@@ -32,8 +32,7 @@ type MeshConfig struct {
 }
 
 type Defaults struct {
-	Pool  int           `yaml:"pool"`
-	Lease time.Duration `yaml:"lease"`
+	Pool int `yaml:"pool"`
 }
 
 type HealthConfig struct {
@@ -46,7 +45,6 @@ type HealthConfig struct {
 type Attachment struct {
 	Credential string         `yaml:"credential"`
 	Pool       int            `yaml:"pool"`
-	Lease      time.Duration  `yaml:"lease"`
 	Forward    *ForwardConfig `yaml:"forward"`
 	Spawn      *SpawnConfig   `yaml:"spawn"`
 }
@@ -76,6 +74,11 @@ type TargetPool struct {
 	// that reclaims one, and it wants to be longer than the conversations that
 	// use it.
 	IdleTimeout time.Duration `yaml:"idleTimeout"`
+
+	// CallTimeout bounds one tool call. A server that never answers would
+	// otherwise take an instance out of service for the life of the relay, since
+	// mesh renews the lease for as long as the work is in hand.
+	CallTimeout time.Duration `yaml:"callTimeout"`
 }
 
 type ForwardConfig struct {
@@ -83,19 +86,25 @@ type ForwardConfig struct {
 
 	URL     string            `yaml:"url"`
 	Headers map[string]string `yaml:"headers"`
-	// Timeout bounds one request to the application. Zero means no timeout,
-	// which is usually right: a tool may legitimately take minutes, and the
-	// lease is what protects against a hang.
-	Timeout time.Duration `yaml:"timeout"`
 }
 
 type SpawnConfig struct {
 	TargetPool `yaml:",inline"`
 
-	Command string            `yaml:"command"`
-	Args    []string          `yaml:"args"`
-	Env     map[string]string `yaml:"env"`
-	WorkDir string            `yaml:"workDir"`
+	Command string   `yaml:"command"`
+	Args    []string `yaml:"args"`
+	WorkDir string   `yaml:"workDir"`
+
+	// Env gives the child these variables with these values.
+	Env map[string]string `yaml:"env"`
+
+	// PassEnv gives the child these variables as this process has them.
+	//
+	// A child is given almost nothing by default — see relay.BaseEnv — because
+	// the relay's environment is where its own credential lives, and a child
+	// that can read it can attach to mesh as this relay. Name what the server
+	// needs rather than handing it everything.
+	PassEnv []string `yaml:"passEnv"`
 }
 
 const (
@@ -169,28 +178,6 @@ func (c *Config) resolve() error {
 	return nil
 }
 
-// Secrets returns every secret the relay holds, so a spawned child's environment
-// can be stripped of them.
-//
-// A spawn target's own env is deliberately left out: those values were configured
-// to be given to the child. Everything here was configured for the relay's own use,
-// and a child that can read the relay's credential can attach to mesh as the relay.
-func (c *Config) Secrets() []string {
-	var out []string
-	for _, a := range c.Attachments {
-		if a == nil {
-			continue
-		}
-		out = append(out, a.Credential)
-		if a.Forward != nil {
-			for _, value := range a.Forward.Headers {
-				out = append(out, value)
-			}
-		}
-	}
-	return out
-}
-
 func (a *Attachment) resolve(defaults Defaults) error {
 	var err error
 	if a.Credential, err = expandEnv(a.Credential); err != nil {
@@ -201,9 +188,6 @@ func (a *Attachment) resolve(defaults Defaults) error {
 	}
 	if a.Pool == 0 {
 		a.Pool = defaults.Pool
-	}
-	if a.Lease == 0 {
-		a.Lease = defaults.Lease
 	}
 
 	switch {

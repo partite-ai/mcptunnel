@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func writeConfig(t *testing.T, body string) string {
@@ -26,7 +25,6 @@ func TestLoadConfig(t *testing.T) {
 	path := writeConfig(t, `
 defaults:
   pool: 4
-  lease: 30s
 attachments:
   - credential: ${RELAY_TOKEN}
     forward:
@@ -37,6 +35,9 @@ attachments:
     spawn:
       command: python
       args: [server.py]
+      passEnv: [PYTHONPATH]
+      env:
+        PYTHONUNBUFFERED: "1"
 `)
 
 	cfg, err := LoadConfig(path)
@@ -54,7 +55,7 @@ attachments:
 	if first.Forward.Headers["X-Partite-Relay-Secret"] != "shared" {
 		t.Fatalf("header was not expanded: %q", first.Forward.Headers["X-Partite-Relay-Secret"])
 	}
-	if first.Pool != 4 || first.Lease != 30*time.Second {
+	if first.Pool != 4 {
 		t.Fatalf("defaults were not applied: %+v", first)
 	}
 	if first.Forward.Pool != 4 {
@@ -68,6 +69,15 @@ attachments:
 	}
 	if second.Spawn.Pool != 4 || second.Spawn.IdleTimeout != defaultIdleTimeout {
 		t.Fatalf("spawn defaults were not applied: %+v", second.Spawn)
+	}
+
+	// A child is given what it is named and nothing else, so both ways of naming
+	// one have to survive loading.
+	if len(second.Spawn.PassEnv) != 1 || second.Spawn.PassEnv[0] != "PYTHONPATH" {
+		t.Fatalf("passEnv was lost: %+v", second.Spawn)
+	}
+	if second.Spawn.Env["PYTHONUNBUFFERED"] != "1" {
+		t.Fatalf("env was lost: %+v", second.Spawn)
 	}
 }
 

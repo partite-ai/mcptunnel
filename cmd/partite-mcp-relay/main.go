@@ -22,7 +22,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/partite-ai/mcptunnel"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/partite-ai/mcptunnel/protocol"
+	"github.com/partite-ai/mcptunnel/relay"
 )
 
 const version = "0.1.0"
@@ -79,8 +81,7 @@ Flags:
   -config PATH     configuration file, for more than one attachment
   -forward URL     forward to an MCP endpoint the application already serves
   -mesh URL        mesh to serve (default: the Partite cloud endpoint)
-  -lease DURATION  how long mesh holds a delivered message for this relay
-  -pool N          instances to keep, which is also how many it serves at once
+  -pool N          workers to run, which is how many calls it serves at once
   -health ADDR     serve readiness on a loopback address, for a container probe
   -log-level LEVEL debug, info, warn or error
 
@@ -99,7 +100,6 @@ type flags struct {
 	configPath string
 	forwardURL string
 	meshURL    string
-	lease      time.Duration
 	pool       int
 	healthAddr string
 	logLevel   string
@@ -124,8 +124,7 @@ func parseFlags(name string, args []string) (*flags, error) {
 	fs.StringVar(&f.configPath, "config", "", "configuration file")
 	fs.StringVar(&f.forwardURL, "forward", "", "MCP endpoint to forward to")
 	fs.StringVar(&f.meshURL, "mesh", os.Getenv(meshURLEnv), "mesh to serve")
-	fs.DurationVar(&f.lease, "lease", 0, "lease duration")
-	fs.IntVar(&f.pool, "pool", 0, "instances of the application to keep, which is also how many messages it serves at once")
+	fs.IntVar(&f.pool, "pool", 0, "workers to run, which is how many calls this relay serves at once")
 	fs.StringVar(&f.healthAddr, "health", "", "loopback address to serve readiness on")
 	fs.StringVar(&f.logLevel, "log-level", "info", "debug, info, warn or error")
 	if err := fs.Parse(args); err != nil {
@@ -154,7 +153,7 @@ func (f *flags) configure() (*Config, error) {
 		return nil, fmt.Errorf("no credential: set %s, or use -config", tokenEnv)
 	}
 
-	a := &Attachment{Credential: token, Pool: f.pool, Lease: f.lease}
+	a := &Attachment{Credential: token, Pool: f.pool}
 	switch {
 	case f.forwardURL != "" && len(f.spawnArgv) > 0:
 		return nil, errors.New("-forward and a spawn command are alternatives; pick one")
@@ -168,7 +167,7 @@ func (f *flags) configure() (*Config, error) {
 
 	cfg := &Config{
 		Mesh:        MeshConfig{URL: f.meshURL},
-		Defaults:    Defaults{Pool: f.pool, Lease: f.lease},
+		Defaults:    Defaults{Pool: f.pool},
 		Attachments: []*Attachment{a},
 		Health:      HealthConfig{Address: f.healthAddr},
 	}
@@ -197,41 +196,6 @@ func newLogger(level string) *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: l}))
 }
 
-// targetPoolOf reports the resolved pool settings of an attachment's target.
-func targetPoolOf(a *Attachment) TargetPool {
-	if a.Forward != nil {
-		return a.Forward.TargetPool
-	}
-	return a.Spawn.TargetPool
-}
-
-func newTarget(cfg *Config, a *Attachment, logger *slog.Logger) Target {
-	if a.Forward != nil {
-		return newForwardTarget(a.Forward)
-	}
-	return newSpawnTarget(a.Spawn, cfg.Secrets(), logger)
-}
-
-func newClient(cfg *Config, a *Attachment, target Target, logger *slog.Logger) *mcptunnel.Client {
-	return &mcptunnel.Client{
-		BaseURL:     cfg.Mesh.URL,
-		Token:       a.Credential,
-		Lease:       a.Lease,
-		ClientInfo:  &mcptunnel.ClientInfo{Name: "partite-mcp-relay", Version: version},
-		MaxInFlight: targetPoolOf(a).Pool,
-		Logger:      logger,
-		// No timeout: a poll and the event stream are both meant to be held open,
-		// and a deadline on the client would cut them at the same interval.
-		HTTPClient: &http.Client{},
-		// A declaration only travels when a session is created, so a changed tool
-		// list replaces the session and the new one carries the new list.
-		Redeclare: func(redeclare func()) func() {
-			target.OnToolsChanged(redeclare)
-			return func() { target.OnToolsChanged(func() {}) }
-		},
-	}
-}
-
 func runServe(args []string) error {
 	f, err := parseFlags("run", args)
 	if err != nil {
@@ -245,65 +209,52 @@ func runServe(args []string) error {
 
 	if cfg.Mesh.URL == "" {
 		logger.Info("no mesh URL configured, using the Partite cloud endpoint",
-			"url", mcptunnel.DefaultBaseURL)
+			"url", protocol.DefaultBaseURL)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	runners := make([]*runner, 0, len(cfg.Attachments))
+	attachments := make([]*attachment, 0, len(cfg.Attachments))
 	for i, a := range cfg.Attachments {
 		attachmentLogger := logger.With("attachment", i+1)
-		target := newTarget(cfg, a, attachmentLogger)
-		runners = append(runners, newRunner(
-			newClient(cfg, a, target, attachmentLogger),
-			target,
-			attachmentLogger,
-		))
+		attachmentLogger.Info("serving", "target", describeTarget(a))
+		attachments = append(attachments, newAttachment(cfg.Mesh.URL, a, attachmentLogger))
 	}
 
 	if cfg.Health.Address != "" {
-		stopHealth := serveHealth(cfg.Health.Address, runners, logger)
+		stopHealth := serveHealth(cfg.Health.Address, attachments, logger)
 		defer stopHealth()
 	}
 
 	// Attachments are independent: one failing or reconnecting must not disturb
 	// the others, so a fatal error from one does not cancel the rest.
 	var wg sync.WaitGroup
-	errs := make([]error, len(runners))
-	for i, r := range runners {
+	errs := make([]error, len(attachments))
+	for i, a := range attachments {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := r.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			if err := a.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				errs[i] = err
-				r.logger.Error("attachment stopped", "error", err)
+				a.logger.Error("attachment stopped", "error", err)
 			}
 		}()
 	}
 	wg.Wait()
 
-	// Hand back anything still leased so another relay takes it immediately
-	// rather than after the lease expires. Run has already waited for what was
-	// in flight, so this is only what did not finish.
-	drainCtx, cancelDrain := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancelDrain()
-	for _, r := range runners {
-		r.Drain(drainCtx)
-	}
-
 	return errors.Join(errs...)
 }
 
-func serveHealth(addr string, runners []*runner, logger *slog.Logger) func() {
+func serveHealth(addr string, attachments []*attachment, logger *slog.Logger) func() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
-		for _, r := range runners {
-			if !r.Ready() {
+		for _, a := range attachments {
+			if !a.Ready() {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				_, _ = w.Write([]byte("not attached\n"))
 				return
@@ -329,7 +280,8 @@ func serveHealth(addr string, runners []*runner, logger *slog.Logger) func() {
 // runInventory prints what the relay would declare, without attaching.
 //
 // This answers "why can mesh not see my tool" without reading mesh's logs: if
-// the tool is missing here, the problem is the server, not the wiring.
+// the tool is missing here, the problem is the server, not the wiring. It needs
+// no credential, because it never talks to mesh.
 func runInventory(args []string) error {
 	f, err := parseFlags("inventory", args)
 	if err != nil {
@@ -337,26 +289,28 @@ func runInventory(args []string) error {
 	}
 	logger := newLogger(f.logLevel)
 
-	target, err := targetForDiagnostics(f, logger)
+	dial, closeTarget, err := dialForDiagnostics(f, logger)
 	if err != nil {
 		return err
 	}
-	defer target.Close()
+	defer closeTarget()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	decl, err := target.Inventory(ctx)
+	tools, err := toolsOf(ctx, dial)
 	if err != nil {
 		return err
 	}
 
 	out := json.NewEncoder(os.Stdout)
 	out.SetIndent("", "  ")
-	return out.Encode(decl)
+	return out.Encode(struct {
+		Tools []*mcp.Tool `json:"tools"`
+	}{Tools: tools})
 }
 
-// runCheck creates one session, reports what mesh accepted, and exits.
+// runCheck declares once, reports what mesh accepted, and exits.
 func runCheck(args []string) error {
 	f, err := parseFlags("check", args)
 	if err != nil {
@@ -371,101 +325,81 @@ func runCheck(args []string) error {
 	if len(cfg.Attachments) != 1 {
 		return fmt.Errorf("check works on one attachment at a time, but %d are configured", len(cfg.Attachments))
 	}
-	a := cfg.Attachments[0]
-
-	target := newTarget(cfg, a, logger)
-	defer target.Close()
+	configured := cfg.Attachments[0]
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	c := newClient(cfg, a, target, logger)
-	checker := &checkHandler{target: target, done: make(chan struct{})}
+	// A check declares and waits; it never serves, so there is no relay here.
+	dial, closeTarget := dialFor(configured, logger)
+	defer closeTarget()
 
-	go func() {
-		if err := c.Run(ctx, checker); err != nil {
-			checker.fail(err)
-		}
+	tools, err := toolsOf(ctx, dial)
+	if err != nil {
+		return fmt.Errorf("reaching the MCP server: %w", err)
+	}
+
+	tunnel := protocol.NewClient(cfg.Mesh.URL, configured.Credential,
+		protocol.WithClientInfo("partite-mcp-relay", version))
+	defer func() {
+		closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer closeCancel()
+		_ = tunnel.Close(closeCtx)
 	}()
 
-	select {
-	case <-ctx.Done():
-		if checker.err != nil {
-			return checker.err
-		}
-		return errors.New("timed out before mesh accepted the session")
-	case <-checker.done:
-		// Mesh reports nothing about what the credential resolved to: the relay
-		// sent no identifier and needs none back. That it accepted the session at
-		// all is the answer the check was after.
-		fmt.Printf("serving\n  mesh:    %s\n  target:  %s\n  tools:   %d\n",
-			meshDescription(c), target.Describe(), checker.toolCount)
-		return nil
+	tunnel.SetTools(tools)
+	if err := tunnel.AwaitRegistration(ctx); err != nil {
+		return err
 	}
+
+	// Mesh reports nothing about what the credential resolved to: the relay sent
+	// no identifier and needs none back. That it accepted the session at all is
+	// the answer the check was after.
+	fmt.Printf("serving\n  mesh:    %s\n  target:  %s\n  tools:   %d\n",
+		meshDescription(cfg.Mesh.URL), describeTarget(configured), len(tools))
+	return nil
 }
 
-func meshDescription(c *mcptunnel.Client) string {
-	if c.UsingDefaultBaseURL() {
-		return mcptunnel.DefaultBaseURL + " (default)"
+func meshDescription(url string) string {
+	if url == "" {
+		return protocol.DefaultBaseURL + " (default)"
 	}
-	return c.BaseURL
+	return url
 }
 
-// targetForDiagnostics builds a target without needing a credential, since
-// inventory never talks to mesh.
-func targetForDiagnostics(f *flags, logger *slog.Logger) (Target, error) {
+// dialForDiagnostics builds a dial without needing a credential.
+func dialForDiagnostics(f *flags, logger *slog.Logger) (relay.Dial, func(), error) {
 	switch {
 	case f.forwardURL != "" && len(f.spawnArgv) > 0:
-		return nil, errors.New("-forward and a spawn command are alternatives; pick one")
+		return nil, nil, errors.New("-forward and a spawn command are alternatives; pick one")
 	case f.forwardURL != "":
-		cfg := &ForwardConfig{URL: f.forwardURL}
-		return newForwardTarget(cfg), nil
+		a := &Attachment{Forward: &ForwardConfig{URL: f.forwardURL}}
+		dial, closeTarget := dialFor(a, logger)
+		return dial, closeTarget, nil
 	case len(f.spawnArgv) > 0:
-		cfg := &SpawnConfig{Command: f.spawnArgv[0], Args: f.spawnArgv[1:]}
-		if err := (&Attachment{Credential: "unused", Spawn: cfg}).resolve(Defaults{}); err != nil {
-			return nil, err
-		}
-		return newSpawnTarget(cfg, nil, logger), nil
+		a := &Attachment{Spawn: &SpawnConfig{Command: f.spawnArgv[0], Args: f.spawnArgv[1:]}}
+		dial, closeTarget := dialFor(a, logger)
+		return dial, closeTarget, nil
 	case f.configPath != "":
 		cfg, err := LoadConfig(f.configPath)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if len(cfg.Attachments) != 1 {
-			return nil, fmt.Errorf("inventory works on one attachment at a time, but %d are configured", len(cfg.Attachments))
+			return nil, nil, fmt.Errorf("inventory works on one attachment at a time, but %d are configured", len(cfg.Attachments))
 		}
-		return newTarget(cfg, cfg.Attachments[0], logger), nil
+		dial, closeTarget := dialFor(cfg.Attachments[0], logger)
+		return dial, closeTarget, nil
 	default:
-		return nil, errors.New("nothing to inspect: pass -forward URL, or -- followed by a command to spawn")
+		return nil, nil, errors.New("nothing to inspect: pass -forward URL, or -- followed by a command to spawn")
 	}
 }
 
-// checkHandler creates one session and reports.
-type checkHandler struct {
-	target    Target
-	done      chan struct{}
-	closeOnce sync.Once
-	toolCount int
-	err       error
-}
-
-func (h *checkHandler) Declare(ctx context.Context) (*mcptunnel.Declaration, error) {
-	decl, err := h.target.Inventory(ctx)
-	if err != nil {
-		return nil, err
+// plural renders a count with its noun, so output reads as English rather than
+// as a field dump.
+func plural(n int, noun string) string {
+	if n == 1 {
+		return fmt.Sprintf("%d %s", n, noun)
 	}
-	if decl.Tools != nil {
-		h.toolCount = len(decl.Tools.Tools)
-	}
-	return decl, nil
+	return fmt.Sprintf("%d %ss", n, noun)
 }
-
-func (h *checkHandler) HandleSession(context.Context) {
-	h.closeOnce.Do(func() { close(h.done) })
-}
-
-func (h *checkHandler) HandleMessage(context.Context, *mcptunnel.Envelope) {}
-func (h *checkHandler) HandleSessionEnded(context.Context, error)          {}
-func (h *checkHandler) fail(err error)                                     { h.err = err }
-
-var _ mcptunnel.Handler = (*checkHandler)(nil)
