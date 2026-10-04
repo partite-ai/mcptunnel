@@ -18,7 +18,7 @@ import (
 type sharedWorkers struct {
 	// calls is unbuffered, so a send waits for a worker to be free. That wait is
 	// the whole of the relay's backpressure.
-	calls chan *protocol.ToolCall
+	calls chan *protocol.Delivery
 
 	// stopping closes when no more calls are coming, and is what workers leave
 	// on. Closing calls instead would be shorter, and would turn a dispatch
@@ -30,7 +30,7 @@ type sharedWorkers struct {
 
 func newSharedWorkers(ctx context.Context, r *Relay) *sharedWorkers {
 	w := &sharedWorkers{
-		calls:    make(chan *protocol.ToolCall),
+		calls:    make(chan *protocol.Delivery),
 		stopping: make(chan struct{}),
 	}
 	for range r.workers {
@@ -43,7 +43,7 @@ func newSharedWorkers(ctx context.Context, r *Relay) *sharedWorkers {
 	return w
 }
 
-func (w *sharedWorkers) dispatch(ctx context.Context, call *protocol.ToolCall) error {
+func (w *sharedWorkers) dispatch(ctx context.Context, call *protocol.Delivery) error {
 	select {
 	case w.calls <- call:
 		return nil

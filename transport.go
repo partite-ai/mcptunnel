@@ -112,16 +112,17 @@ func (t *Transport) Connect(context.Context) (mcp.Connection, error) {
 	lifetime, stop := context.WithCancel(context.Background())
 
 	c := &connection{
-		client:     t.client,
-		clientInfo: t.clientInfo,
-		lifetime:   lifetime,
-		stop:       stop,
-		calls:      make(chan *protocol.ToolCall),
-		toServer:   make(chan jsonrpc.Message, 8),
-		slots:      make(chan struct{}, t.maxConcurrent),
-		serving:    make(map[string]*protocol.ToolCall),
-		listing:    make(map[string]bool),
-		takerDone:  make(chan struct{}),
+		client:      t.client,
+		clientInfo:  t.clientInfo,
+		lifetime:    lifetime,
+		stop:        stop,
+		calls:       make(chan *protocol.Delivery),
+		toServer:    make(chan jsonrpc.Message, 8),
+		slots:       make(chan struct{}, t.maxConcurrent),
+		serving:     make(map[string]*protocol.Delivery),
+		listing:     make(map[string]bool),
+		discovering: make(map[string]bool),
+		takerDone:   make(chan struct{}),
 	}
 
 	// Ask to hear about tool list changes before asking what the list is, so a
@@ -131,8 +132,10 @@ func (t *Transport) Connect(context.Context) (mcp.Connection, error) {
 		stop()
 		return nil, err
 	}
-	// The tool list has to reach mesh before anything can be queued against it.
-	if err := c.askForTools(); err != nil {
+	// The capabilities say whether mesh may send resource reads. The tool list
+	// is asked for once they are in, so both reach mesh in the first
+	// declaration and the relay registers once.
+	if err := c.askForCapabilities(); err != nil {
 		stop()
 		return nil, err
 	}
@@ -150,7 +153,7 @@ type connection struct {
 	stop     context.CancelFunc
 
 	// calls carries work from the taker to Read.
-	calls chan *protocol.ToolCall
+	calls chan *protocol.Delivery
 
 	// toServer carries everything Read returns that is not a delivered call: the
 	// requests this transport originates, and the refusals it owes the server.
@@ -161,10 +164,11 @@ type connection struct {
 	// with nowhere to run.
 	slots chan struct{}
 
-	mu      sync.Mutex
-	nextID  int64
-	serving map[string]*protocol.ToolCall
-	listing map[string]bool
+	mu          sync.Mutex
+	nextID      int64
+	serving     map[string]*protocol.Delivery
+	listing     map[string]bool
+	discovering map[string]bool
 
 	takerDone chan struct{}
 
@@ -219,7 +223,7 @@ func (c *connection) Close() error {
 		// now, and mesh would otherwise wait out each lease before offering the
 		// work to another relay.
 		c.mu.Lock()
-		unfinished := make([]*protocol.ToolCall, 0, len(c.serving))
+		unfinished := make([]*protocol.Delivery, 0, len(c.serving))
 		for id, call := range c.serving {
 			unfinished = append(unfinished, call)
 			delete(c.serving, id)
@@ -240,7 +244,7 @@ func (c *connection) SessionID() string { return "" }
 // takeCalls asks mesh for work, one call at a time.
 //
 // It takes a slot first, so the transport never holds a call it cannot put in
-// front of the server, and it is the only caller of TakeToolCall, which allows
+// front of the server, and it is the only caller of TakeDelivery, which allows
 // one at a time.
 func (c *connection) takeCalls() {
 	defer close(c.takerDone)
@@ -252,7 +256,7 @@ func (c *connection) takeCalls() {
 			return
 		}
 
-		call, err := c.client.TakeToolCall(c.lifetime)
+		call, err := c.client.TakeDelivery(c.lifetime)
 		if err != nil {
 			<-c.slots
 			if c.lifetime.Err() == nil {
@@ -288,6 +292,22 @@ func (c *connection) askForTools() error {
 	return c.ask(&jsonrpc.Request{ID: id, Method: "tools/list", Params: params})
 }
 
+// askForCapabilities queues a server/discover, whose answer carries the
+// server's capabilities.
+func (c *connection) askForCapabilities() error {
+	id, raw := c.takeID()
+
+	c.mu.Lock()
+	c.discovering[raw] = true
+	c.mu.Unlock()
+
+	params, err := json.Marshal(&mcp.DiscoverParams{Meta: c.requestMeta(nil)})
+	if err != nil {
+		return fmt.Errorf("mcptunnel: encoding a discover request: %w", err)
+	}
+	return c.ask(&jsonrpc.Request{ID: id, Method: "server/discover", Params: params})
+}
+
 // askToWatchTools subscribes to the notification that says the tool list moved.
 //
 // Without it a server has nowhere to send one: this protocol has no standing
@@ -319,14 +339,24 @@ func (c *connection) ask(req *jsonrpc.Request) error {
 	}
 }
 
-// callRequest turns a delivered call into the request the server will answer.
-func (c *connection) callRequest(call *protocol.ToolCall) (jsonrpc.Message, error) {
+// callRequest turns a delivered call or read into the request the server will
+// answer.
+func (c *connection) callRequest(call *protocol.Delivery) (jsonrpc.Message, error) {
 	id, raw := c.takeID()
 
-	params := *call.Request.Params
-	params.Meta = c.requestMeta(call.Request.Params.Meta)
+	var method string
+	var params any
+	if call.Read != nil {
+		read := *call.Read.Params
+		read.Meta = c.requestMeta(call.Read.Params.Meta)
+		method, params = "resources/read", &read
+	} else {
+		toolCall := *call.Call.Params
+		toolCall.Meta = c.requestMeta(call.Call.Params.Meta)
+		method, params = "tools/call", &toolCall
+	}
 
-	encoded, err := json.Marshal(&params)
+	encoded, err := json.Marshal(params)
 	if err != nil {
 		// Nothing can serve this, so end the delivery rather than leaving mesh
 		// to wait out the lease, and carry on.
@@ -339,7 +369,7 @@ func (c *connection) callRequest(call *protocol.ToolCall) (jsonrpc.Message, erro
 	c.serving[raw] = call
 	c.mu.Unlock()
 
-	return &jsonrpc.Request{ID: id, Method: "tools/call", Params: encoded}, nil
+	return &jsonrpc.Request{ID: id, Method: method, Params: encoded}, nil
 }
 
 // requestMeta is the _meta a request carries, which is what lets a server serve
@@ -371,6 +401,8 @@ func (c *connection) answered(ctx context.Context, resp *jsonrpc.Response) error
 	delete(c.serving, key)
 	wasListing := c.listing[key]
 	delete(c.listing, key)
+	wasDiscovering := c.discovering[key]
+	delete(c.discovering, key)
 	c.mu.Unlock()
 
 	switch {
@@ -379,6 +411,11 @@ func (c *connection) answered(ctx context.Context, resp *jsonrpc.Response) error
 		return c.endDelivery(ctx, call, resp)
 	case wasListing:
 		return c.declare(resp)
+	case wasDiscovering:
+		c.declareCapabilities(resp)
+		// The tool list has to reach mesh before anything can be queued
+		// against it.
+		return c.askForTools()
 	default:
 		// A reply to something nobody is waiting for. There is nowhere to put it
 		// and nothing it can break.
@@ -387,7 +424,7 @@ func (c *connection) answered(ctx context.Context, resp *jsonrpc.Response) error
 }
 
 // endDelivery answers the delivery a reply belongs to.
-func (c *connection) endDelivery(ctx context.Context, call *protocol.ToolCall, resp *jsonrpc.Response) error {
+func (c *connection) endDelivery(ctx context.Context, call *protocol.Delivery, resp *jsonrpc.Response) error {
 	defer call.Close()
 
 	// The result exists whatever is happening to the connection it came over, so
@@ -408,14 +445,37 @@ func (c *connection) endDelivery(ctx context.Context, call *protocol.ToolCall, r
 		})
 	}
 
-	var result mcp.CallToolResult
-	if err := json.Unmarshal(resp.Result, &result); err != nil {
+	unreadable := func(err error) error {
 		return call.Fail(ctx, &jsonrpc.Error{
 			Code:    jsonrpc.CodeInternalError,
 			Message: fmt.Sprintf("the MCP server's result could not be read: %s", err),
 		})
 	}
+	if call.Read != nil {
+		var result mcp.ReadResourceResult
+		if err := json.Unmarshal(resp.Result, &result); err != nil {
+			return unreadable(err)
+		}
+		return call.CompleteRead(ctx, &result)
+	}
+	var result mcp.CallToolResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		return unreadable(err)
+	}
 	return call.Complete(ctx, &result)
+}
+
+// declareCapabilities tells mesh what the server can do. A server that does not
+// answer server/discover declares nothing, and is given tool calls only.
+func (c *connection) declareCapabilities(resp *jsonrpc.Response) {
+	if resp.Error != nil {
+		return
+	}
+	var discovered mcp.DiscoverResult
+	if err := json.Unmarshal(resp.Result, &discovered); err != nil {
+		return
+	}
+	c.client.SetCapabilities(discovered.Capabilities)
 }
 
 // declare tells mesh what the server serves.

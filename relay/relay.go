@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/partite-ai/mcp-lite/client"
 	"github.com/partite-ai/mcptunnel/protocol"
 )
 
@@ -201,10 +202,11 @@ func New(tunnel *protocol.Client, dial Dial, opts ...Option) *Relay {
 // the work in flight cancelled, and a cancelled call is handed back rather than
 // answered, so nothing is lost either way.
 func (r *Relay) Run(ctx context.Context) error {
-	tools, err := r.toolList(ctx)
+	tools, capabilities, err := r.toolList(ctx)
 	if err != nil {
 		return err
 	}
+	r.tunnel.SetCapabilities(capabilities)
 	r.tunnel.SetTools(tools)
 
 	// Calls get a context of their own, outliving ctx, so that cancelling ctx
@@ -255,7 +257,7 @@ func (r *Relay) Run(ctx context.Context) error {
 func (r *Relay) takeCalls(ctx context.Context, dispatch dispatcher) error {
 	failures := 0
 	for {
-		call, err := r.tunnel.TakeToolCall(ctx)
+		call, err := r.tunnel.TakeDelivery(ctx)
 		switch {
 		case err == nil:
 			failures = 0
@@ -312,10 +314,10 @@ func takeRetryPause(failures int) time.Duration {
 // that is serving a call. Connecting carries its own deadline and listing gets
 // the same allowance again: a server that completes the handshake and then says
 // nothing would otherwise hang a relay at startup with no sign of why.
-func (r *Relay) toolList(ctx context.Context) ([]*mcp.Tool, error) {
+func (r *Relay) toolList(ctx context.Context) ([]*mcp.Tool, *mcp.ServerCapabilities, error) {
 	session, err := r.connectToList(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer session.Close()
 
@@ -324,14 +326,22 @@ func (r *Relay) toolList(ctx context.Context) ([]*mcp.Tool, error) {
 		ctx, cancel = context.WithTimeout(ctx, r.connectTimeout)
 		defer cancel()
 	}
-	return toolsOf(ctx, session)
+	tools, err := toolsOf(ctx, session)
+	if err != nil {
+		return nil, nil, err
+	}
+	var capabilities *mcp.ServerCapabilities
+	if result := session.InitializeResult(); result != nil {
+		capabilities = result.Capabilities
+	}
+	return tools, capabilities, nil
 }
 
 // connectToServe opens a session that will serve calls.
 //
 // It asks to hear about tool list changes, because a session that is going to be
 // around is the one worth telling.
-func (r *Relay) connectToServe(ctx context.Context) (*mcp.ClientSession, error) {
+func (r *Relay) connectToServe(ctx context.Context) (*client.Session, error) {
 	return r.connect(ctx, r.noteToolListChanged)
 }
 
@@ -343,17 +353,19 @@ func (r *Relay) connectToServe(ctx context.Context) (*mcp.ClientSession, error) 
 // relay open a session to find out what changed, be told again by that session,
 // open another, and never stop. For a spawned server, every turn of that is a
 // new child process.
-func (r *Relay) connectToList(ctx context.Context) (*mcp.ClientSession, error) {
+func (r *Relay) connectToList(ctx context.Context) (*client.Session, error) {
 	return r.connect(ctx, nil)
 }
 
 // connect opens one MCP client session on the server being fronted.
 //
-// The session outlives ctx: the SDK gives the connection a context whose Done
-// channel is nil, so cancelling this one ends the handshake and nothing else.
+// It uses mcp-lite rather than the SDK's client, so the tool list it declares
+// to mesh carries each schema as the server wrote it.
+//
+// The session outlives ctx: cancelling it ends the handshake and nothing else.
 // That is what lets a short deadline bound connecting without bounding the
 // session it produces.
-func (r *Relay) connect(ctx context.Context, onToolListChanged func()) (*mcp.ClientSession, error) {
+func (r *Relay) connect(ctx context.Context, onToolListChanged func()) (*client.Session, error) {
 	if r.connectTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, r.connectTimeout)
@@ -365,18 +377,12 @@ func (r *Relay) connect(ctx context.Context, onToolListChanged func()) (*mcp.Cli
 		return nil, fmt.Errorf("reaching the MCP server: %w", err)
 	}
 
-	var opts *mcp.ClientOptions
-	if onToolListChanged != nil {
-		opts = &mcp.ClientOptions{
-			// The SDK subscribes to this only when the server says it reports
-			// changes, so a server that cannot report them costs nothing here.
-			ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) {
-				onToolListChanged()
-			},
-		}
-	}
-
-	session, err := mcp.NewClient(r.clientInfo, opts).Connect(ctx, transport, nil)
+	// The session listens for changes only when the server says it reports
+	// them, so a server that cannot report them costs nothing here.
+	session, err := client.Connect(ctx, transport, &client.Options{
+		ClientInfo:      r.clientInfo,
+		ToolListChanged: onToolListChanged,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("connecting to the MCP server: %w", err)
 	}
@@ -387,8 +393,8 @@ func (r *Relay) connect(ctx context.Context, onToolListChanged func()) (*mcp.Cli
 //
 // A notification says the list moved but not what it moved to, and several
 // arriving together need only one answer, so a full buffer is nothing to wait
-// for. Dropping the notification rather than blocking also keeps this off the
-// session's own goroutine, which is where the SDK calls it from.
+// for. Dropping the notification rather than blocking also keeps the session's
+// callback from waiting on the watcher.
 func (r *Relay) noteToolListChanged() {
 	select {
 	case r.toolListChanges <- struct{}{}:
@@ -409,11 +415,12 @@ func (r *Relay) watchToolList(ctx context.Context) {
 	for {
 		select {
 		case <-r.toolListChanges:
-			tools, err := r.toolList(ctx)
+			tools, capabilities, err := r.toolList(ctx)
 			if err != nil {
 				r.logger.Warn("re-listing the MCP server's tools failed", "error", err)
 				continue
 			}
+			r.tunnel.SetCapabilities(capabilities)
 			r.tunnel.SetTools(tools)
 		case <-ctx.Done():
 			return
@@ -421,7 +428,7 @@ func (r *Relay) watchToolList(ctx context.Context) {
 	}
 }
 
-func toolsOf(ctx context.Context, session *mcp.ClientSession) ([]*mcp.Tool, error) {
+func toolsOf(ctx context.Context, session *client.Session) ([]*mcp.Tool, error) {
 	var tools []*mcp.Tool
 	for tool, err := range session.Tools(ctx, nil) {
 		if err != nil {

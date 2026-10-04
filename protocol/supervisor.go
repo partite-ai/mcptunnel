@@ -62,7 +62,7 @@ func (s *supervisor) toolListChanged() {
 
 // run keeps a session registered for as long as the client is running.
 //
-// It is the only thing that registers or replaces one. Callers of TakeToolCall
+// It is the only thing that registers or replaces one. Callers of TakeDelivery
 // wait for whatever it has published rather than racing each other to create a
 // session, which is what makes several concurrent callers share one.
 func (s *supervisor) run() {
@@ -169,7 +169,7 @@ func (s *supervisor) holdSession(live *session, revision uint64) {
 		select {
 		case <-sessionOver:
 			// Mesh ended the session. Retiring it is what tells anything parked
-			// in TakeToolCall to wait for the replacement.
+			// in TakeDelivery to wait for the replacement.
 			s.client.session.retire(live)
 			return
 		case <-retired:
@@ -322,19 +322,27 @@ func (s *supervisor) readEvents(ctx context.Context, live *session) (streamOutco
 // awaitToolList blocks until SetTools has said what this relay serves, and
 // returns that list with the revision it is. It reports false when the client is
 // closing and nothing will be declared.
-func (s *supervisor) awaitToolList() (json.RawMessage, uint64, bool) {
+func (s *supervisor) awaitToolList() (declaration, uint64, bool) {
 	for {
 		s.client.tools.Lock()
-		list, revision := s.client.tools.list, s.client.tools.revision
+		declared := declaration{tools: s.client.tools.list, capabilities: s.client.tools.capabilities}
+		revision := s.client.tools.revision
 		s.client.tools.Unlock()
 
-		if list != nil {
-			return list, revision, true
+		if declared.tools != nil {
+			return declared, revision, true
 		}
 		select {
 		case <-s.toolsChanged:
 		case <-s.lifetime.Done():
-			return nil, 0, false
+			return declaration{}, 0, false
 		}
 	}
+}
+
+// declaration is what a session declares: the tools a relay serves, and the
+// capabilities of its server.
+type declaration struct {
+	tools        json.RawMessage
+	capabilities json.RawMessage
 }

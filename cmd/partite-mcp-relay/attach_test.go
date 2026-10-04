@@ -59,7 +59,7 @@ func TestSpawningReachesTheServerAndListsItsTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	tools, err := toolsOf(ctx, dial)
+	tools, _, err := toolsOf(ctx, dial)
 	if err != nil {
 		t.Fatalf("listing a spawned server's tools: %v", err)
 	}
@@ -90,7 +90,7 @@ func TestForwardingReachesTheServerAndSendsItsHeaders(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	tools, err := toolsOf(ctx, dial)
+	tools, _, err := toolsOf(ctx, dial)
 	if err != nil {
 		t.Fatalf("listing a forwarded server's tools: %v", err)
 	}

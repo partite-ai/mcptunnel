@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/partite-ai/mcp-lite/client"
 	"github.com/partite-ai/mcptunnel/protocol"
 	"github.com/partite-ai/mcptunnel/relay"
 )
@@ -126,32 +127,38 @@ func targetPoolOf(a *Attachment) TargetPool {
 	return a.Spawn.TargetPool
 }
 
-// toolsOf lists what a target serves, without a credential and without mesh.
+// toolsOf lists what a target serves, and the capabilities it declares, without
+// a credential and without mesh.
 //
 // This is what the inventory subcommand is: connecting an MCP client and asking
 // is the whole of it, and doing it here rather than in the relay package keeps a
 // diagnostic out of the code that serves calls.
-func toolsOf(ctx context.Context, dial relay.Dial) ([]*mcp.Tool, error) {
+func toolsOf(ctx context.Context, dial relay.Dial) ([]*mcp.Tool, *mcp.ServerCapabilities, error) {
 	transport, err := dial(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "partite-mcp-relay", Version: version}, nil)
-	session, err := client.Connect(ctx, transport, nil)
+	session, err := client.Connect(ctx, transport, &client.Options{
+		ClientInfo: &mcp.Implementation{Name: "partite-mcp-relay", Version: version},
+	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer session.Close()
 
 	var tools []*mcp.Tool
 	for tool, err := range session.Tools(ctx, nil) {
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		tools = append(tools, tool)
 	}
-	return tools, nil
+	var capabilities *mcp.ServerCapabilities
+	if result := session.InitializeResult(); result != nil {
+		capabilities = result.Capabilities
+	}
+	return tools, capabilities, nil
 }
 
 // childLog turns a spawned server's stderr into log lines.

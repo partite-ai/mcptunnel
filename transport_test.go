@@ -25,14 +25,16 @@ import (
 // queued calls and collects the answers.
 type fakeMesh struct {
 	server *httptest.Server
+	mux    *http.ServeMux
 	queue  chan *delivery
 
 	nextReceipt atomic.Int64
 
-	mu        sync.Mutex
-	declared  [][]*mcp.Tool
-	responses map[string]json.RawMessage
-	released  map[string]bool
+	mu           sync.Mutex
+	declared     [][]*mcp.Tool
+	capabilities []json.RawMessage
+	responses    map[string]json.RawMessage
+	released     map[string]bool
 
 	answered   chan string
 	registered chan struct{}
@@ -48,7 +50,13 @@ type delivery struct {
 
 func startFakeMesh(t *testing.T) *fakeMesh {
 	t.Helper()
+	m := newFakeMesh()
+	m.server = httptest.NewServer(m.mux)
+	t.Cleanup(m.server.Close)
+	return m
+}
 
+func newFakeMesh() *fakeMesh {
 	m := &fakeMesh{
 		queue:      make(chan *delivery, 64),
 		responses:  make(map[string]json.RawMessage),
@@ -75,9 +83,7 @@ func startFakeMesh(t *testing.T) *fakeMesh {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("DELETE /mcp/tunnel/leases", m.release)
-
-	m.server = httptest.NewServer(mux)
-	t.Cleanup(m.server.Close)
+	m.mux = mux
 	return m
 }
 
@@ -86,11 +92,13 @@ func (m *fakeMesh) createSession(w http.ResponseWriter, r *http.Request) {
 		Tools struct {
 			Tools []*mcp.Tool `json:"tools"`
 		} `json:"tools"`
+		Capabilities json.RawMessage `json:"capabilities"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
 	m.mu.Lock()
 	m.declared = append(m.declared, body.Tools.Tools)
+	m.capabilities = append(m.capabilities, body.Capabilities)
 	m.mu.Unlock()
 
 	select {
@@ -441,7 +449,9 @@ func TestACallFromTheServerIsRefused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// What the transport asks for on its own behalf, out of the way first.
+	// What the transport asks for on its own behalf, out of the way first: the
+	// subscription and the capabilities. The tool list waits for an answer to
+	// the second.
 	for range 2 {
 		if _, err := conn.Read(ctx); err != nil {
 			t.Fatalf("reading the transport's own requests: %v", err)

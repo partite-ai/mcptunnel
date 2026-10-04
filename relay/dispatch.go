@@ -26,7 +26,7 @@ var errNoLongerAccepting = errors.New("relay: no longer accepting calls")
 type dispatcher interface {
 	// dispatch gives one call to a worker, blocking until one takes it. Blocking
 	// is what stops the relay taking more work than it can run.
-	dispatch(ctx context.Context, call *protocol.ToolCall) error
+	dispatch(ctx context.Context, call *protocol.Delivery) error
 
 	// stopAccepting tells the workers that no more calls are coming. It is called
 	// once the taker has returned, so no dispatch is in flight.
@@ -71,10 +71,15 @@ const attemptsPerCall = 2
 // this relay wrote explaining why there is neither. The one exception is a relay
 // shutting down, where the call is handed back instead and mesh delivers it
 // again, because an answer nobody waited for is worse than a redelivery.
-func (r *Relay) serveCall(ctx context.Context, inst *instance, call *protocol.ToolCall) {
+func (r *Relay) serveCall(ctx context.Context, inst *instance, call *protocol.Delivery) {
 	defer call.Close()
 
-	params := outgoingCall(call.Request.Params)
+	if call.Read != nil {
+		r.serveRead(ctx, inst, call)
+		return
+	}
+
+	params := outgoingCall(call.Call.Params)
 
 	var result *mcp.CallToolResult
 	var err error
@@ -136,11 +141,68 @@ func (r *Relay) callOnce(ctx context.Context, inst *instance, params *mcp.CallTo
 	return inst.callTool(callCtx, params)
 }
 
-func (r *Relay) complete(ctx context.Context, call *protocol.ToolCall, result *mcp.CallToolResult, tool string) {
+func (r *Relay) complete(ctx context.Context, call *protocol.Delivery, result *mcp.CallToolResult, tool string) {
 	if err := call.Complete(ctx, result); err != nil {
 		r.logger.Warn("returning a result to mesh failed",
 			"tool", tool, "conversation", call.ConversationID, "error", err)
 	}
+}
+
+// serveRead reads one resource on inst and ends the delivery. It tries a fresh
+// connection once, the way serveCall does. A read has no error result, so every
+// failure is answered with a JSON-RPC error.
+func (r *Relay) serveRead(ctx context.Context, inst *instance, call *protocol.Delivery) {
+	params := &mcp.ReadResourceParams{Meta: maps.Clone(call.Read.Params.Meta), URI: call.Read.Params.URI}
+
+	var result *mcp.ReadResourceResult
+	var err error
+	for attempt := range attemptsPerCall {
+		result, err = r.readOnce(ctx, inst, params)
+		if err == nil || connectionSurvived(err) {
+			break
+		}
+		inst.drop()
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || attempt == attemptsPerCall-1 {
+			break
+		}
+		r.logger.Warn("the connection to the MCP server failed, trying a fresh one",
+			"uri", params.URI, "conversation", call.ConversationID, "error", err)
+	}
+
+	var failure *jsonrpc.Error
+	switch {
+	case err == nil:
+		if err := call.CompleteRead(ctx, result); err != nil {
+			r.logger.Warn("returning a resource to mesh failed",
+				"uri", params.URI, "conversation", call.ConversationID, "error", err)
+		}
+		return
+	case ctx.Err() != nil:
+		// Shutting down: the read is handed back and mesh delivers it again.
+		return
+	case errors.Is(err, context.DeadlineExceeded):
+		failure = &jsonrpc.Error{Code: jsonrpc.CodeInternalError,
+			Message: fmt.Sprintf("reading %s did not finish within %s and was given up on", params.URI, r.callTimeout)}
+	default:
+		if failure = serverRefusal(err); failure == nil {
+			failure = &jsonrpc.Error{Code: jsonrpc.CodeInternalError,
+				Message: fmt.Sprintf("the MCP server behind this relay could not be reached: %s", err)}
+		}
+	}
+	if err := call.Fail(ctx, failure); err != nil {
+		r.logger.Warn("returning an error to mesh failed",
+			"uri", params.URI, "conversation", call.ConversationID, "error", err)
+	}
+}
+
+// readOnce makes one attempt at a read, bounded by the relay's call timeout.
+func (r *Relay) readOnce(ctx context.Context, inst *instance, params *mcp.ReadResourceParams) (*mcp.ReadResourceResult, error) {
+	if r.callTimeout <= 0 {
+		return inst.readResource(ctx, params)
+	}
+	readCtx, cancel := context.WithTimeout(ctx, r.callTimeout)
+	defer cancel()
+	return inst.readResource(readCtx, params)
 }
 
 // outgoingCall turns a delivered call into one this relay can make.

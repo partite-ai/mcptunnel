@@ -24,9 +24,10 @@ type session struct {
 //
 // It is safe to call again after a failure: a session whose token never reached
 // the relay has nothing holding it open, so mesh discards it.
-func (c *Client) createSession(ctx context.Context, tools json.RawMessage, previous string) (*session, error) {
+func (c *Client) createSession(ctx context.Context, declared declaration, previous string) (*session, error) {
 	body, err := json.Marshal(&sessionRequest{
-		Tools:                tools,
+		Tools:                declared.tools,
+		Capabilities:         declared.capabilities,
 		ClientInfo:           c.clientInfo,
 		PreviousSessionToken: previous,
 	})

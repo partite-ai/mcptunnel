@@ -47,7 +47,7 @@ type conversationWorker struct {
 
 	// calls is unbuffered, so a second call for this conversation waits for the
 	// first to be answered.
-	calls chan *protocol.ToolCall
+	calls chan *protocol.Delivery
 
 	// assignedCalls counts the calls given to this worker that it has not
 	// finished. It is read and written under conversationWorkers.mu and it is
@@ -65,7 +65,7 @@ func newConversationWorkers(ctx context.Context, r *Relay) *conversationWorkers 
 	}
 }
 
-func (w *conversationWorkers) dispatch(ctx context.Context, call *protocol.ToolCall) error {
+func (w *conversationWorkers) dispatch(ctx context.Context, call *protocol.Delivery) error {
 	worker, err := w.workerFor(call.ConversationID)
 	if err != nil {
 		return err
@@ -103,7 +103,7 @@ func (w *conversationWorkers) workerFor(conversationID string) (*conversationWor
 	if worker == nil {
 		worker = &conversationWorker{
 			conversationID: conversationID,
-			calls:          make(chan *protocol.ToolCall),
+			calls:          make(chan *protocol.Delivery),
 		}
 		w.byConversation[conversationID] = worker
 

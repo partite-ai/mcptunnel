@@ -5,6 +5,7 @@ go 1.26.5
 require (
 	github.com/google/jsonschema-go v0.4.3
 	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/partite-ai/mcp-lite v0.0.0-20261004050552-6db41744d075
 	gopkg.in/yaml.v3 v3.0.1
 )
 

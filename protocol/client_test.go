@@ -21,14 +21,16 @@ import (
 // fakeMesh is the smallest thing that speaks the mesh side: it registers
 // sessions, hands out queued calls to a poll, and collects what comes back.
 type fakeMesh struct {
-	mu        sync.Mutex
-	sessions  int
-	declared  []json.RawMessage
-	previous  []string
-	responses map[string]json.RawMessage
-	renewed   map[string]int
-	released  []string
-	refuseKey bool
+	mu       sync.Mutex
+	sessions int
+	declared []json.RawMessage
+	// capabilities is what each session declared its server could do.
+	capabilities []json.RawMessage
+	previous     []string
+	responses    map[string]json.RawMessage
+	renewed      map[string]int
+	released     []string
+	refuseKey    bool
 	// forgotten are session tokens mesh will no longer accept, which is how a
 	// test makes a poll find its session gone.
 	forgotten map[string]bool
@@ -153,6 +155,7 @@ func (m *fakeMesh) createSession(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 	m.sessions++
 	m.declared = append(m.declared, req.Tools)
+	m.capabilities = append(m.capabilities, req.Capabilities)
 	m.previous = append(m.previous, req.PreviousSessionToken)
 	token := fmt.Sprintf("pts_s%d_secret", m.sessions)
 	heartbeat := m.heartbeatMS
@@ -388,17 +391,17 @@ func TestTakeAndComplete(t *testing.T) {
 
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
 
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	defer got.Close()
 
 	if got.ConversationID != "convo-1" {
 		t.Fatalf("conversation: %q", got.ConversationID)
 	}
-	if got.Request.Params.Name != "echo" {
-		t.Fatalf("tool: %q", got.Request.Params.Name)
+	if got.Call.Params.Name != "echo" {
+		t.Fatalf("tool: %q", got.Call.Params.Name)
 	}
 
 	result := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "you said: hello"}}}
@@ -452,9 +455,9 @@ func TestASlowCallerDoesNotBlockOthers(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
 	mesh.queue <- queuedCall("receipt-slow", "convo-1", "echo")
-	slow, err := client.TakeToolCall(ctx)
+	slow, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	// Deliberately never completed until the end: it stands in for a handler
 	// wedged on a dependency that never answers.
@@ -464,7 +467,7 @@ func TestASlowCallerDoesNotBlockOthers(t *testing.T) {
 		receipt := fmt.Sprintf("receipt-%d", i)
 		mesh.queue <- queuedCall(receipt, "convo-1", "echo")
 
-		next, err := client.TakeToolCall(ctx)
+		next, err := client.TakeDelivery(ctx)
 		if err != nil {
 			t.Fatalf("call %d was not handed over: %v", i, err)
 		}
@@ -488,9 +491,9 @@ func TestLeaseIsRenewedWhileWorking(t *testing.T) {
 	queued.LeaseMS = 100 // renews every 50ms
 	mesh.queue <- queued
 
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	defer got.Close()
 
@@ -516,8 +519,8 @@ func TestCloseHandsBackOutstandingWork(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
-	if _, err := client.TakeToolCall(ctx); err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+	if _, err := client.TakeDelivery(ctx); err != nil {
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 
 	if err := client.Close(ctx); err != nil {
@@ -547,9 +550,9 @@ func TestCloseAfterCompleteDoesNothing(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	if err := got.Complete(ctx, &mcp.CallToolResult{}); err != nil {
 		t.Fatalf("Complete: %v", err)
@@ -579,7 +582,7 @@ func TestARefusedKeyIsReportedAndSticky(t *testing.T) {
 
 	client.SetTools(echoTool())
 
-	if _, err := client.TakeToolCall(ctx); err == nil {
+	if _, err := client.TakeDelivery(ctx); err == nil {
 		t.Fatal("expected the refusal to be reported")
 	} else if !strings.Contains(err.Error(), "refused") {
 		t.Fatalf("got %v", err)
@@ -587,7 +590,7 @@ func TestARefusedKeyIsReportedAndSticky(t *testing.T) {
 
 	// And again, without having gone back to mesh in between.
 	before := mesh.sessionCount()
-	if _, err := client.TakeToolCall(ctx); err == nil {
+	if _, err := client.TakeDelivery(ctx); err == nil {
 		t.Fatal("expected the refusal to be reported again")
 	}
 	if after := mesh.sessionCount(); after != before {
@@ -653,7 +656,7 @@ func TestAForgottenSessionIsReplacedBeforeTheCallerSeesIt(t *testing.T) {
 	mesh.forget("pts_s1_secret")
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
 
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
 		t.Fatalf("the caller saw the session being replaced: %v", err)
 	}
@@ -677,7 +680,7 @@ func TestTheSupervisorNoticesAForgottenSessionWithNoCallerWaiting(t *testing.T) 
 	client.SetTools(echoTool())
 	waitUntil(t, "the first session", func() bool { return mesh.sessionCount() == 1 })
 
-	// Nobody is in TakeToolCall, so nothing is polling. Mesh terminating the
+	// Nobody is in TakeDelivery, so nothing is polling. Mesh terminating the
 	// session has to be noticed through the event stream.
 	mesh.forget("pts_s1_secret")
 	mesh.endStreams()
@@ -686,9 +689,9 @@ func TestTheSupervisorNoticesAForgottenSessionWithNoCallerWaiting(t *testing.T) 
 
 	// And the replacement serves work.
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	defer got.Close()
 }
@@ -708,9 +711,9 @@ func TestShutdownWaitsForOutstandingCalls(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 
 	finished := make(chan error, 1)
@@ -724,7 +727,7 @@ func TestShutdownWaitsForOutstandingCalls(t *testing.T) {
 	}
 
 	// And no further work is handed out while draining.
-	if _, err := client.TakeToolCall(ctx); !errors.Is(err, ErrShuttingDown) {
+	if _, err := client.TakeDelivery(ctx); !errors.Is(err, ErrShuttingDown) {
 		t.Fatalf("got %v, want ErrShuttingDown", err)
 	}
 
@@ -767,9 +770,9 @@ func TestShutdownClosesEvenWhenTheWaitExpires(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	// Deliberately never finished: it stands in for work that outlives the
 	// grace period a shutdown was given.
@@ -787,7 +790,7 @@ func TestShutdownClosesEvenWhenTheWaitExpires(t *testing.T) {
 	}
 
 	// Closed regardless, so nothing is left half shut down.
-	if _, err := client.TakeToolCall(ctx); !errors.Is(err, ErrClosed) {
+	if _, err := client.TakeDelivery(ctx); !errors.Is(err, ErrClosed) {
 		t.Fatalf("the client was left open: %v", err)
 	}
 	if err := client.Close(ctx); err != nil {
@@ -811,15 +814,15 @@ func TestASecondShutdownReportsTheFirst(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 
 	first := make(chan error, 1)
 	go func() { first <- client.Shutdown(ctx) }()
 	waitUntil(t, "the shutdown to begin", func() bool {
-		_, err := client.TakeToolCall(ctx)
+		_, err := client.TakeDelivery(ctx)
 		return errors.Is(err, ErrShuttingDown)
 	})
 
@@ -851,8 +854,8 @@ func TestCloseWithAnExpiredContextSkipsMeshQuietly(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
-	if _, err := client.TakeToolCall(ctx); err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+	if _, err := client.TakeDelivery(ctx); err != nil {
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 
 	expired, cancelExpired := context.WithCancel(ctx)
@@ -874,7 +877,7 @@ func TestCloseWithAnExpiredContextSkipsMeshQuietly(t *testing.T) {
 	}
 
 	// And the client really is closed.
-	if _, err := client.TakeToolCall(ctx); !errors.Is(err, ErrClosed) {
+	if _, err := client.TakeDelivery(ctx); !errors.Is(err, ErrClosed) {
 		t.Fatalf("the client was left open: %v", err)
 	}
 }
@@ -930,9 +933,9 @@ func TestASilentEventStreamIsGivenUpOn(t *testing.T) {
 
 	// Work still flows: the supervisor was not parked by the dead stream.
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	got.Close()
 }
@@ -952,7 +955,7 @@ func TestAPacedPollIsWaitedOutRatherThanReported(t *testing.T) {
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
 
 	started := time.Now()
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
 		t.Fatalf("the pacing reached the caller: %v", err)
 	}
@@ -975,9 +978,9 @@ func TestAnOversizedResultBecomesAToolError(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	defer got.Close()
 
@@ -1023,9 +1026,9 @@ func TestAnUnencodableResultIsReported(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	defer got.Close()
 
@@ -1051,9 +1054,9 @@ func TestA403OnAReceiptDoesNotStopTheRelay(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 
 	// One 403 from a misconfigured hop, then mesh itself.
@@ -1064,7 +1067,7 @@ func TestA403OnAReceiptDoesNotStopTheRelay(t *testing.T) {
 
 	// And the relay is still serving.
 	mesh.queue <- queuedCall("receipt-2", "convo-1", "echo")
-	next, err := client.TakeToolCall(ctx)
+	next, err := client.TakeDelivery(ctx)
 	if err != nil {
 		t.Fatalf("the relay stopped after a 403 on a receipt: %v", err)
 	}
@@ -1082,9 +1085,9 @@ func TestAStaleReceiptEndsTheCall(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	defer got.Close()
 
@@ -1105,9 +1108,9 @@ func TestCompleteRetriesThroughAFailure(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	defer got.Close()
 
@@ -1134,12 +1137,12 @@ func TestOnlyOneCallIsTakenAtATime(t *testing.T) {
 	// The first take is parked waiting for work, so the poll is in flight.
 	parked := make(chan error, 1)
 	go func() {
-		_, err := client.TakeToolCall(ctx)
+		_, err := client.TakeDelivery(ctx)
 		parked <- err
 	}()
 	waitUntil(t, "the first take to be polling", func() bool { return mesh.pollCount.Load() >= 1 })
 
-	if _, err := client.TakeToolCall(ctx); !errors.Is(err, ErrTakeInProgress) {
+	if _, err := client.TakeDelivery(ctx); !errors.Is(err, ErrTakeInProgress) {
 		t.Fatalf("got %v, want ErrTakeInProgress", err)
 	}
 
@@ -1149,7 +1152,7 @@ func TestOnlyOneCallIsTakenAtATime(t *testing.T) {
 		t.Fatalf("the parked take failed: %v", err)
 	}
 	mesh.queue <- queuedCall("receipt-2", "convo-1", "echo")
-	next, err := client.TakeToolCall(ctx)
+	next, err := client.TakeDelivery(ctx)
 	if err != nil {
 		t.Fatalf("taking was not released: %v", err)
 	}
@@ -1176,9 +1179,9 @@ func TestTheWireCarriesWhatTheProtocolSays(t *testing.T) {
 	queued.LeaseMS = 100
 	mesh.queue <- queued
 
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	defer got.Close()
 
@@ -1211,7 +1214,7 @@ func TestARefusedDeclarationReachesTheCaller(t *testing.T) {
 	brief, cancelBrief := context.WithTimeout(ctx, 3*time.Second)
 	defer cancelBrief()
 
-	_, err := client.TakeToolCall(brief)
+	_, err := client.TakeDelivery(brief)
 	if err == nil {
 		t.Fatal("expected the refusal to be reported")
 	}
@@ -1231,13 +1234,13 @@ func TestUnservableDeliveriesAreNotLeftHeld(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
 	notACall := queuedCall("receipt-refused", "convo-1", "echo")
-	notACall.Request = json.RawMessage(`{"jsonrpc":"2.0","id":"req-1","method":"resources/read","params":{}}`)
+	notACall.Request = json.RawMessage(`{"jsonrpc":"2.0","id":"req-1","method":"prompts/get","params":{}}`)
 	mesh.queue <- notACall
 	mesh.queue <- queuedCall("receipt-good", "convo-1", "echo")
 
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	defer got.Close()
 	if got.receipt != "receipt-good" {
@@ -1269,9 +1272,9 @@ func TestNoGoroutineOutlivesClose(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	if err := got.Complete(ctx, &mcp.CallToolResult{}); err != nil {
 		t.Fatalf("Complete: %v", err)
@@ -1335,9 +1338,9 @@ func TestAFailedRenewalIsRetriedBeforeTheLeaseLapses(t *testing.T) {
 	mesh.queue <- queued
 	mesh.answer("leases.renew", http.StatusInternalServerError, 1, nil)
 
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	defer got.Close()
 
@@ -1371,9 +1374,9 @@ func TestCompletingDoesNotBlockBehindClose(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 
 	// Releasing stalls for longer than the test allows, standing in for an
@@ -1410,9 +1413,9 @@ func TestAJsonRpcErrorIsPassedOn(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
 
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	defer got.Close()
 
@@ -1460,9 +1463,9 @@ func TestFailingWithNoErrorAnswersNothing(t *testing.T) {
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 	mesh.queue <- queuedCall("receipt-1", "convo-1", "echo")
 
-	got, err := client.TakeToolCall(ctx)
+	got, err := client.TakeDelivery(ctx)
 	if err != nil {
-		t.Fatalf("TakeToolCall: %v", err)
+		t.Fatalf("TakeDelivery: %v", err)
 	}
 	defer got.Close()
 
@@ -1488,7 +1491,7 @@ func TestADeclarationMeshRefusesIsReportedAsFinal(t *testing.T) {
 	mesh.answer("sessions", http.StatusBadRequest, -1, nil)
 	client.SetTools(echoTool())
 
-	if _, err := client.TakeToolCall(ctx); err == nil {
+	if _, err := client.TakeDelivery(ctx); err == nil {
 		t.Fatal("expected taking to fail")
 	}
 	failed := client.Failed()
@@ -1501,7 +1504,7 @@ func TestADeclarationMeshRefusesIsReportedAsFinal(t *testing.T) {
 
 	// And it stays failed: asking again gives the same answer, which is what
 	// stops a caller looping for ever.
-	if _, err := client.TakeToolCall(ctx); err == nil {
+	if _, err := client.TakeDelivery(ctx); err == nil {
 		t.Fatal("expected taking to keep failing")
 	}
 	if got := client.Failed(); got == nil {

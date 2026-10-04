@@ -14,13 +14,15 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// ToolCall is one tool call mesh has handed to this relay.
+// Delivery is one request mesh has handed to this relay: a tool call, or a
+// resource read for a relay that declared the resources capability.
 //
-// Whoever receives it owns it, and must finish it: [ToolCall.Complete] with a
-// result, or at least [ToolCall.Close] to hand it back. Until one of those
+// Whoever receives it owns it, and must finish it: [Delivery.Complete] or
+// [Delivery.CompleteRead] with a result, [Delivery.Fail] with an error, or at
+// least [Delivery.Close] to hand it back. Until one of those
 // happens the client keeps renewing its lease, so mesh holds it for this relay
 // and gives it to nobody else.
-type ToolCall struct {
+type Delivery struct {
 	// ConversationID is the conversation whose run produced this call.
 	//
 	// It is informational. Mesh never reads it back, and a relay uses it only to
@@ -28,9 +30,11 @@ type ToolCall struct {
 	// state per conversation.
 	ConversationID string
 
-	// Request is the call to serve. Its Session is nil: nothing here runs an
-	// mcp.Server, so there is no session to attach.
-	Request *mcp.CallToolRequest
+	// Call is the tool call to serve, and Read the resource read. Exactly one is
+	// set. Their Session is nil: nothing here runs an mcp.Server, so there is no
+	// session to attach.
+	Call *mcp.CallToolRequest
+	Read *mcp.ReadResourceRequest
 
 	client  *Client
 	receipt string
@@ -44,8 +48,8 @@ type ToolCall struct {
 	once sync.Once
 }
 
-// newToolCall reads a delivery as a tool call and starts renewing its lease.
-func (c *Client) newToolCall(delivered *envelope) (*ToolCall, error) {
+// newDelivery reads a delivered request and starts renewing its lease.
+func (c *Client) newDelivery(delivered *envelope) (*Delivery, error) {
 	message, err := jsonrpc.DecodeMessage(delivered.Request)
 	if err != nil {
 		return nil, fmt.Errorf("the delivered message is not JSON-RPC: %w", err)
@@ -54,22 +58,28 @@ func (c *Client) newToolCall(delivered *envelope) (*ToolCall, error) {
 	if !ok {
 		return nil, errors.New("the delivered message is not a JSON-RPC request")
 	}
-	if request.Method != "tools/call" {
-		return nil, fmt.Errorf("this relay serves tools/call, not %s", request.Method)
-	}
-
-	var params mcp.CallToolParamsRaw
-	if err := json.Unmarshal(request.Params, &params); err != nil {
-		return nil, fmt.Errorf("reading the call's parameters: %w", err)
-	}
-
-	call := &ToolCall{
+	call := &Delivery{
 		ConversationID: delivered.ConversationID,
-		Request:        &mcp.CallToolRequest{Params: &params},
 		client:         c,
 		receipt:        delivered.Receipt,
 		id:             request.ID,
 		lease:          delivered.lease(),
+	}
+	switch request.Method {
+	case methodCallTool:
+		var params mcp.CallToolParamsRaw
+		if err := json.Unmarshal(request.Params, &params); err != nil {
+			return nil, fmt.Errorf("reading the call's parameters: %w", err)
+		}
+		call.Call = &mcp.CallToolRequest{Params: &params}
+	case methodReadResource:
+		var params mcp.ReadResourceParams
+		if err := json.Unmarshal(request.Params, &params); err != nil {
+			return nil, fmt.Errorf("reading the read's parameters: %w", err)
+		}
+		call.Read = &mcp.ReadResourceRequest{Params: &params}
+	default:
+		return nil, fmt.Errorf("this relay serves tools/call and resources/read, not %s", request.Method)
 	}
 
 	if !c.calls.add(call) {
@@ -95,11 +105,27 @@ func (c *Client) newToolCall(delivered *envelope) (*ToolCall, error) {
 // A result mesh will not accept is replaced with one saying so, rather than
 // retried for ever or dropped: the run waiting on this call gets a tool error it
 // can act on instead of hanging until the lease lapses.
-func (t *ToolCall) Complete(ctx context.Context, result *mcp.CallToolResult) error {
+func (t *Delivery) Complete(ctx context.Context, result *mcp.CallToolResult) error {
+	if t.Call == nil {
+		return errors.New("mcptunnel: this delivery is not a tool call")
+	}
 	body, err := t.responseBody(result)
 	if err != nil {
 		// Nothing was sent, so the delivery is still ours. The caller can try a
 		// result that encodes, or Close the call and let mesh redeliver it.
+		return err
+	}
+	return t.answer(ctx, body)
+}
+
+// CompleteRead returns the result of a resource read and ends the delivery. It
+// retries the way [Delivery.Complete] does.
+func (t *Delivery) CompleteRead(ctx context.Context, result *mcp.ReadResourceResult) error {
+	if t.Read == nil {
+		return errors.New("mcptunnel: this delivery is not a resource read")
+	}
+	body, err := t.responseBody(result)
+	if err != nil {
 		return err
 	}
 	return t.answer(ctx, body)
@@ -115,11 +141,11 @@ func (t *ToolCall) Complete(ctx context.Context, result *mcp.CallToolResult) err
 // that decision on everyone's behalf, and this is not the layer that knows.
 //
 // A tool that ran and failed is not this: that is a result with IsError set, and
-// goes through [ToolCall.Complete].
+// goes through [Delivery.Complete].
 //
 // Like Complete it keeps trying until mesh has it, and ends the delivery either
 // way.
-func (t *ToolCall) Fail(ctx context.Context, failure *jsonrpc.Error) error {
+func (t *Delivery) Fail(ctx context.Context, failure *jsonrpc.Error) error {
 	if failure == nil {
 		return errors.New("mcptunnel: no error to report")
 	}
@@ -134,7 +160,7 @@ func (t *ToolCall) Fail(ctx context.Context, failure *jsonrpc.Error) error {
 //
 // A body mesh will not take is replaced once with a result saying so, which is
 // the only thing left that can still reach the run waiting on the call.
-func (t *ToolCall) answer(ctx context.Context, body []byte) error {
+func (t *Delivery) answer(ctx context.Context, body []byte) error {
 	substituted := false
 	for attempt := 0; ; attempt++ {
 		err := t.submit(ctx, body)
@@ -154,7 +180,7 @@ func (t *ToolCall) answer(ctx context.Context, body []byte) error {
 				t.finish()
 				return err
 			}
-			body, err = t.responseBody(rejectedResult(rejected))
+			body, err = t.rejectedBody(rejected)
 			if err != nil {
 				t.finish()
 				return err
@@ -179,7 +205,7 @@ func (t *ToolCall) answer(ctx context.Context, body []byte) error {
 //
 // The id is the one mesh delivered, not anything the fronted server used: mesh
 // pairs the reply with the request it sent.
-func (t *ToolCall) errorBody(failure *jsonrpc.Error) ([]byte, error) {
+func (t *Delivery) errorBody(failure *jsonrpc.Error) ([]byte, error) {
 	raw, err := jsonrpc.EncodeMessage(&jsonrpc.Response{ID: t.id, Error: failure})
 	if err != nil {
 		return nil, fmt.Errorf("mcptunnel: encoding the reply: %w", err)
@@ -191,8 +217,18 @@ func (t *ToolCall) errorBody(failure *jsonrpc.Error) ([]byte, error) {
 	return body, nil
 }
 
+// rejectedBody is what answers the delivery in place of a body mesh would not
+// take: a tool error for a call, and a JSON-RPC error for a read, which has no
+// error result of its own.
+func (t *Delivery) rejectedBody(rejected *bodyRejectedError) ([]byte, error) {
+	if t.Read != nil {
+		return t.errorBody(rejectedRead(rejected))
+	}
+	return t.responseBody(rejectedResult(rejected))
+}
+
 // responseBody encodes a result as the body that answers this delivery.
-func (t *ToolCall) responseBody(result *mcp.CallToolResult) ([]byte, error) {
+func (t *Delivery) responseBody(result any) ([]byte, error) {
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		return nil, fmt.Errorf("mcptunnel: encoding the result: %w", err)
@@ -225,13 +261,22 @@ func rejectedResult(rejected *bodyRejectedError) *mcp.CallToolResult {
 	}
 }
 
+// rejectedRead stands in for a read result mesh would not take.
+func rejectedRead(rejected *bodyRejectedError) *jsonrpc.Error {
+	reason := "this resource could not be returned to the mesh"
+	if rejected.tooLarge() {
+		reason = "this resource was too large to return to the mesh"
+	}
+	return &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: reason}
+}
+
 // Close hands the call back if it was not completed, and does nothing if it was.
 //
 // It is safe to call unconditionally, which is what makes `defer call.Close()`
 // the right thing to write. Releasing is best-effort and happens in the
 // background: it saves another relay waiting out the lease, and if it does not
 // reach mesh the lease expiring has the same effect a little later.
-func (t *ToolCall) Close() {
+func (t *Delivery) Close() {
 	if !t.end() {
 		return
 	}
@@ -249,7 +294,7 @@ func (t *ToolCall) Close() {
 // that wants to tell mesh does so afterwards: a request inside the once would
 // block every other entrant behind it, so a Close during shutdown would stall
 // the Complete of a result that had already landed.
-func (t *ToolCall) end() bool {
+func (t *Delivery) end() bool {
 	ended := false
 	t.once.Do(func() {
 		ended = true
@@ -261,11 +306,11 @@ func (t *ToolCall) end() bool {
 
 // finish ends the call without handing it back, for a Complete that already
 // answered it.
-func (t *ToolCall) finish() { t.end() }
+func (t *Delivery) finish() { t.end() }
 
 // release hands the call back and waits for mesh to say so. Close does the same
 // thing in the background; a shutdown wants to know it happened.
-func (t *ToolCall) release(ctx context.Context) error {
+func (t *Delivery) release(ctx context.Context) error {
 	if !t.end() {
 		return nil
 	}
@@ -273,15 +318,15 @@ func (t *ToolCall) release(ctx context.Context) error {
 }
 
 // submit posts the result once.
-func (t *ToolCall) submit(ctx context.Context, body []byte) error {
+func (t *Delivery) submit(ctx context.Context, body []byte) error {
 	return t.client.submitResponse(ctx, t.receipt, body)
 }
 
 // releaseReceipt hands one delivery back by its receipt alone.
 //
 // Ending a delivery needs nothing but its receipt, which is what lets this work
-// for one that never became a ToolCall: a delivery refused on arrival, or one
-// that landed during a shutdown. Keeping it off ToolCall is deliberate — those
+// for one that never became a Delivery: a delivery refused on arrival, or one
+// that landed during a shutdown. Keeping it off Delivery is deliberate — those
 // carry a renewal to stop and a place in the in-flight set to leave, and a
 // half-built one would have neither.
 func (c *Client) releaseReceipt(ctx context.Context, receipt string) error {
@@ -323,7 +368,7 @@ func (c *Client) submitResponse(ctx context.Context, receipt string, body []byte
 // It works from the lease mesh granted, not the one that was asked for: mesh may
 // have given something else, and renewing against a longer interval than it is
 // actually holding would give the work away mid-call.
-func (t *ToolCall) keepLeased(ctx context.Context) {
+func (t *Delivery) keepLeased(ctx context.Context) {
 	// When mesh stops holding this delivery for us, as last known. Renewing moves
 	// it; a failed renewal leaves it where it was.
 	deadline := time.Now().Add(t.lease)
@@ -362,7 +407,7 @@ func (t *ToolCall) keepLeased(ctx context.Context) {
 // the round trip would not finish before the lease lapsed anyway.
 const shortestRenewal = 10 * time.Millisecond
 
-func (t *ToolCall) renew(ctx context.Context) error {
+func (t *Delivery) renew(ctx context.Context) error {
 	path := fmt.Sprintf("%s?lease_ms=%d", pathLeases, t.lease.Milliseconds())
 	resp, err := t.client.sendRequest(ctx, http.MethodPost, path, schemeReceipt, t.receipt, nil)
 	if err != nil {

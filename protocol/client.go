@@ -19,13 +19,13 @@ import (
 // has queued.
 //
 // Work is pulled rather than pushed: mesh is asked for a call only while a
-// caller is inside [Client.TakeToolCall]. Nothing is read ahead and nothing is
+// caller is inside [Client.TakeDelivery]. Nothing is read ahead and nothing is
 // buffered, so the caller's own concurrency is exactly how much work this relay
 // holds, and a call that is slow to serve cannot stop others being taken.
 //
 // A session is kept registered in the background. Registering one, holding it
 // open and replacing it when the tool list changes all happen without the
-// caller doing anything; failures surface from TakeToolCall rather than from
+// caller doing anything; failures surface from TakeDelivery rather than from
 // [Client.SetTools], which is why that takes no context and returns no error.
 type Client struct {
 	// Where to reach mesh, and what to present.
@@ -42,14 +42,15 @@ type Client struct {
 	// session carrying the new one.
 	tools struct {
 		sync.Mutex
-		list     json.RawMessage // a tools/list result, as it goes on the wire
-		revision uint64
+		list         json.RawMessage // a tools/list result, as it goes on the wire
+		capabilities json.RawMessage // the server's capabilities, as they go on the wire
+		revision     uint64
 	}
 
 	// calls are the tool calls handed to callers and not yet finished.
 	calls *inFlightCalls
 
-	// taking is held for the duration of one TakeToolCall, so a client makes at
+	// taking is held for the duration of one TakeDelivery, so a client makes at
 	// most one request for work at a time however many callers it has.
 	taking atomic.Bool
 
@@ -128,7 +129,7 @@ func NewClient(baseURL, token string, opts ...Option) *Client {
 // It registers a session carrying the new list in the background, handing up
 // the live one so mesh never believes nothing is there. Declaring the same
 // tools again does nothing. Errors are not reported here because there is
-// nobody waiting on them; they surface from TakeToolCall, where someone is.
+// nobody waiting on them; they surface from TakeDelivery, where someone is.
 func (c *Client) SetTools(tools []*mcp.Tool) {
 	if tools == nil {
 		// Serving nothing is a valid declaration and a missing one is refused,
@@ -156,7 +157,36 @@ func (c *Client) SetTools(tools []*mcp.Tool) {
 	}
 }
 
-// TakeToolCall waits for a tool call and hands it over.
+// SetCapabilities declares the capabilities of the server this relay fronts.
+// A relay that declares resources is given resource reads as well as tool
+// calls. Like SetTools it registers a new session in the background when the
+// declaration changes, and does nothing until SetTools has been called once.
+func (c *Client) SetCapabilities(capabilities *mcp.ServerCapabilities) {
+	var declaration json.RawMessage
+	if capabilities != nil {
+		encoded, err := json.Marshal(capabilities)
+		if err != nil {
+			c.session.terminate(fmt.Errorf("mcptunnel: encoding the server's capabilities: %w", err))
+			return
+		}
+		declaration = encoded
+	}
+
+	c.tools.Lock()
+	unchanged := string(c.tools.capabilities) == string(declaration)
+	if !unchanged {
+		c.tools.capabilities = declaration
+		c.tools.revision++
+	}
+	listed := c.tools.list != nil
+	c.tools.Unlock()
+
+	if !unchanged && listed {
+		c.supervisor.toolListChanged()
+	}
+}
+
+// TakeDelivery waits for a tool call or a resource read and hands it over.
 //
 // It returns a call, or an error. Some of those errors are final — a refused
 // key, a stop from mesh, a shutdown, a context that is done — and some are mesh
@@ -164,14 +194,14 @@ func (c *Client) SetTools(tools []*mcp.Tool) {
 // getting nowhere says so. Mesh asking this relay to slow down is handled here
 // and never reaches the caller.
 //
-// Whoever receives a call owns it and must finish it, with [ToolCall.Complete]
-// or at least [ToolCall.Close].
+// Whoever receives a call owns it and must finish it, with [Delivery.Complete]
+// or at least [Delivery.Close].
 //
-// Only one call may be taken at a time: a second concurrent TakeToolCall reports
+// Only one call may be taken at a time: a second concurrent TakeDelivery reports
 // [ErrTakeInProgress] rather than opening a second long poll. A relay serves
 // several calls at once by taking one and handing it to a worker, which keeps a
 // client to one poll and one event stream however much work it is doing.
-func (c *Client) TakeToolCall(ctx context.Context) (*ToolCall, error) {
+func (c *Client) TakeDelivery(ctx context.Context) (*Delivery, error) {
 	if !c.taking.CompareAndSwap(false, true) {
 		return nil, ErrTakeInProgress
 	}
@@ -193,7 +223,7 @@ func (c *Client) TakeToolCall(ctx context.Context) (*ToolCall, error) {
 		switch {
 		case errors.As(err, &paced):
 			// Mesh asked this relay to wait. Waiting is the whole point of it
-			// saying so, and a caller looping on TakeToolCall would otherwise
+			// saying so, and a caller looping on TakeDelivery would otherwise
 			// re-poll at once.
 			select {
 			case <-time.After(paced.after):
@@ -216,7 +246,7 @@ func (c *Client) TakeToolCall(ctx context.Context) (*ToolCall, error) {
 			continue
 		}
 
-		call, err := c.newToolCall(delivered)
+		call, err := c.newDelivery(delivered)
 		if errors.Is(err, ErrShuttingDown) || errors.Is(err, ErrClosed) {
 			// A poll already in flight when a shutdown began came back with
 			// work. Hand it straight back rather than starting it.
@@ -239,8 +269,8 @@ func (c *Client) TakeToolCall(ctx context.Context) (*ToolCall, error) {
 // Some failures are final: a credential mesh refuses, a declaration it rejects,
 // a tool list that will not encode. Registering the same thing again cannot
 // change the answer, so the supervisor stops rather than retrying for ever, and
-// every later [Client.TakeToolCall] returns the same error. A caller looping on
-// TakeToolCall asks this before treating a failure as worth another try —
+// every later [Client.TakeDelivery] returns the same error. A caller looping on
+// TakeDelivery asks this before treating a failure as worth another try —
 // otherwise it waits and asks again at its own pace, for ever, which leaves a
 // relay that looks healthy and serves nothing.
 //
@@ -292,7 +322,7 @@ func (c *Client) Shutdown(ctx context.Context) error {
 
 	// Nothing further needs a session: a result goes back against its receipt,
 	// not its session. So stop the supervisor rather than let it register one
-	// nobody will poll, and turn away anything parked in TakeToolCall.
+	// nobody will poll, and turn away anything parked in TakeDelivery.
 	c.supervisor.stop()
 	c.session.terminate(ErrShuttingDown)
 

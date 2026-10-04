@@ -32,6 +32,7 @@ func quiet() *slog.Logger {
 // collect the answers.
 type fakeMesh struct {
 	server *httptest.Server
+	mux    *http.ServeMux
 	queue  chan *delivery
 
 	// sessionStatus, when set, is what session creation answers with instead of
@@ -40,10 +41,11 @@ type fakeMesh struct {
 
 	nextReceipt atomic.Int64
 
-	mu        sync.Mutex
-	declared  []json.RawMessage
-	responses map[string]json.RawMessage
-	released  map[string]bool
+	mu           sync.Mutex
+	declared     []json.RawMessage
+	capabilities []json.RawMessage
+	responses    map[string]json.RawMessage
+	released     map[string]bool
 
 	answered   chan string
 	handedBack chan string
@@ -58,7 +60,13 @@ type delivery struct {
 
 func startFakeMesh(t *testing.T) *fakeMesh {
 	t.Helper()
+	m := newFakeMesh()
+	m.server = httptest.NewServer(m.handler())
+	t.Cleanup(m.server.Close)
+	return m
+}
 
+func newFakeMesh() *fakeMesh {
 	m := &fakeMesh{
 		queue:      make(chan *delivery, 64),
 		responses:  make(map[string]json.RawMessage),
@@ -79,11 +87,11 @@ func startFakeMesh(t *testing.T) *fakeMesh {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("DELETE /mcp/tunnel/leases", m.release)
-
-	m.server = httptest.NewServer(mux)
-	t.Cleanup(m.server.Close)
+	m.mux = mux
 	return m
 }
+
+func (m *fakeMesh) handler() http.Handler { return m.mux }
 
 func (m *fakeMesh) createSession(w http.ResponseWriter, r *http.Request) {
 	if status := m.sessionStatus.Load(); status != 0 {
@@ -92,12 +100,14 @@ func (m *fakeMesh) createSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body struct {
-		Tools json.RawMessage `json:"tools"`
+		Tools        json.RawMessage `json:"tools"`
+		Capabilities json.RawMessage `json:"capabilities"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
 	m.mu.Lock()
 	m.declared = append(m.declared, body.Tools)
+	m.capabilities = append(m.capabilities, body.Capabilities)
 	m.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")

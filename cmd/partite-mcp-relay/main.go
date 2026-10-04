@@ -298,7 +298,7 @@ func runInventory(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	tools, err := toolsOf(ctx, dial)
+	tools, _, err := toolsOf(ctx, dial)
 	if err != nil {
 		return err
 	}
@@ -334,7 +334,7 @@ func runCheck(args []string) error {
 	dial, closeTarget := dialFor(configured, logger)
 	defer closeTarget()
 
-	tools, err := toolsOf(ctx, dial)
+	tools, capabilities, err := toolsOf(ctx, dial)
 	if err != nil {
 		return fmt.Errorf("reaching the MCP server: %w", err)
 	}
@@ -347,6 +347,7 @@ func runCheck(args []string) error {
 		_ = tunnel.Close(closeCtx)
 	}()
 
+	tunnel.SetCapabilities(capabilities)
 	tunnel.SetTools(tools)
 	if err := tunnel.AwaitRegistration(ctx); err != nil {
 		return err

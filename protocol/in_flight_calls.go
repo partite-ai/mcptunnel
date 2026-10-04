@@ -12,7 +12,7 @@ import (
 // whatever is still in it so another relay takes that work straight away.
 type inFlightCalls struct {
 	mu    sync.Mutex
-	calls map[*ToolCall]struct{}
+	calls map[*Delivery]struct{}
 
 	// accepting goes false when the client starts shutting down. The flag lives
 	// here rather than being read from the client's phase so that refusing and
@@ -29,7 +29,7 @@ type inFlightCalls struct {
 
 func newInFlightCalls() *inFlightCalls {
 	return &inFlightCalls{
-		calls:     make(map[*ToolCall]struct{}),
+		calls:     make(map[*Delivery]struct{}),
 		emptied:   make(chan struct{}),
 		accepting: true,
 	}
@@ -37,7 +37,7 @@ func newInFlightCalls() *inFlightCalls {
 
 // add records a call handed to a caller, reporting false once the client has
 // started shutting down and the caller must hand the delivery back instead.
-func (f *inFlightCalls) add(call *ToolCall) bool {
+func (f *inFlightCalls) add(call *Delivery) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -50,12 +50,12 @@ func (f *inFlightCalls) add(call *ToolCall) bool {
 
 // stopAccepting refuses any further call and reports what is still outstanding,
 // in one step so nothing can be added behind it.
-func (f *inFlightCalls) stopAccepting() []*ToolCall {
+func (f *inFlightCalls) stopAccepting() []*Delivery {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.accepting = false
-	calls := make([]*ToolCall, 0, len(f.calls))
+	calls := make([]*Delivery, 0, len(f.calls))
 	for call := range f.calls {
 		calls = append(calls, call)
 	}
@@ -64,7 +64,7 @@ func (f *inFlightCalls) stopAccepting() []*ToolCall {
 
 // remove records a call that has been completed or closed, and wakes anything
 // waiting once the last one has gone.
-func (f *inFlightCalls) remove(call *ToolCall) {
+func (f *inFlightCalls) remove(call *Delivery) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 

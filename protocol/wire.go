@@ -19,6 +19,12 @@ import (
 	"time"
 )
 
+// The methods mesh delivers.
+const (
+	methodCallTool     = "tools/call"
+	methodReadResource = "resources/read"
+)
+
 // DefaultBaseURL is the Partite cloud endpoint, used when no URL is configured.
 const DefaultBaseURL = "https://api.partite.ai"
 
@@ -83,7 +89,7 @@ var (
 	// ErrClosed reports that Close was called and the client is finished.
 	ErrClosed = errors.New("mcptunnel: closed")
 
-	// ErrTakeInProgress reports a second concurrent [Client.TakeToolCall]. One
+	// ErrTakeInProgress reports a second concurrent [Client.TakeDelivery]. One
 	// client asks mesh for work one request at a time, so that a fleet of relays
 	// cannot multiply into a connection per worker; serve more at once by taking
 	// a call and handing it to a worker, not by taking several at once.
@@ -120,8 +126,13 @@ func (e *statusError) Error() string {
 
 // sessionRequest is the body that registers a relay.
 type sessionRequest struct {
-	Tools      json.RawMessage `json:"tools"`
-	ClientInfo *relayInfo      `json:"client_info,omitempty"`
+	Tools json.RawMessage `json:"tools"`
+
+	// Capabilities are the fronted server's capabilities. A relay that declares
+	// resources is given resource reads as well as tool calls.
+	Capabilities json.RawMessage `json:"capabilities,omitempty"`
+
+	ClientInfo *relayInfo `json:"client_info,omitempty"`
 
 	// PreviousSessionToken is a live session this one replaces, so a relay whose
 	// tool list changed leaves no moment where mesh believes nothing is there.
