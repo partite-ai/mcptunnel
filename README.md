@@ -26,7 +26,7 @@ that language, and the relay runs next to it. A Go application can skip the rela
 You configure a credential. It resolves to one connection and one subscription.
 
 ```
-export PARTITE_RELAY_TOKEN=ptk_...
+export PARTITE_RELAY_TOKEN=prt_tk_...
 
 # Launch a server as a child process and speak stdio to it.
 partite-mcp-relay -- python my_server.py

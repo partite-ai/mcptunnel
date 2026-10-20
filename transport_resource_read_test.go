@@ -26,7 +26,7 @@ func TestAResourceReadIsServedOverTheTransport(t *testing.T) {
 				return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/plain", Text: "hello"}}}, nil
 			})
 
-		client := protocol.NewClient("http://mesh.test", "ptk_1_secret", protocol.WithHTTPClient(inprocesshttp.Client(mesh.mux)))
+		client := protocol.NewClient("http://mesh.test", "prt_tk_1_secret", protocol.WithHTTPClient(inprocesshttp.Client(mesh.mux)))
 		ctx, cancel := context.WithCancel(context.Background())
 		ran := make(chan error, 1)
 		go func() { ran <- server.Run(ctx, NewTransport(client)) }()

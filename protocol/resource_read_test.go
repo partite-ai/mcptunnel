@@ -15,7 +15,7 @@ import (
 func startInProcessClient(t *testing.T) (*fakeMesh, *Client) {
 	t.Helper()
 	mesh := newFakeMesh()
-	client := NewClient("http://mesh.test", "ptk_TEST_secret",
+	client := NewClient("http://mesh.test", "prt_tk_TEST_secret",
 		WithHTTPClient(inprocesshttp.Client(mesh.handler())))
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

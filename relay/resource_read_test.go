@@ -28,7 +28,7 @@ func TestAResourceReadIsServed(t *testing.T) {
 				return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/plain", Text: "hello"}}}, nil
 			})
 
-		client := protocol.NewClient("http://mesh.test", "ptk_1_secret",
+		client := protocol.NewClient("http://mesh.test", "prt_tk_1_secret",
 			protocol.WithHTTPClient(inprocesshttp.Client(mesh.handler())))
 		relay := New(client, InProcess(echo.server), WithLogger(quiet()))
 		ctx, cancel := context.WithCancel(context.Background())

@@ -342,7 +342,7 @@ type running struct {
 func run(t *testing.T, mesh *fakeMesh, dial Dial, opts ...Option) *running {
 	t.Helper()
 
-	client := protocol.NewClient(mesh.server.URL, "ptk_1_secret")
+	client := protocol.NewClient(mesh.server.URL, "prt_tk_1_secret")
 	relay := New(client, dial, append([]Option{WithLogger(quiet())}, opts...)...)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -704,7 +704,7 @@ func TestAServerThatCannotBeReachedAtStartupFailsRun(t *testing.T) {
 		return nil, errors.New("nothing is listening")
 	}
 
-	client := protocol.NewClient(mesh.server.URL, "ptk_1_secret")
+	client := protocol.NewClient(mesh.server.URL, "prt_tk_1_secret")
 	relay := New(client, dial, WithLogger(quiet()))
 
 	err := relay.Run(context.Background())
@@ -925,8 +925,8 @@ func envOf(t *testing.T, opts ...SpawnOption) map[string]string {
 
 func TestAChildGetsWhatItNeedsToRunAndNothingElse(t *testing.T) {
 	t.Setenv("PATH", "/usr/bin")
-	t.Setenv("PARTITE_TUNNEL_TOKEN", "ptk_1_secret")
-	t.Setenv("AUTH_HEADER", "Bearer ptk_1_secret")
+	t.Setenv("PARTITE_TUNNEL_TOKEN", "prt_tk_1_secret")
+	t.Setenv("AUTH_HEADER", "Bearer prt_tk_1_secret")
 
 	env := envOf(t)
 

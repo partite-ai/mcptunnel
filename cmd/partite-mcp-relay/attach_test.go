@@ -106,7 +106,7 @@ func TestForwardingReachesTheServerAndSendsItsHeaders(t *testing.T) {
 // A spawned child is given what it needs to run and what it is named, and not
 // the relay's own credential.
 func TestASpawnedChildDoesNotInheritTheRelaysCredential(t *testing.T) {
-	t.Setenv("PARTITE_RELAY_TOKEN", "ptk_1_secret")
+	t.Setenv("PARTITE_RELAY_TOKEN", "prt_tk_1_secret")
 	t.Setenv("PATH", os.Getenv("PATH"))
 
 	a := &Attachment{Spawn: &SpawnConfig{Command: "true", PassEnv: []string{"WANTED"}}}

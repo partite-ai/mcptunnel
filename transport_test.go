@@ -265,7 +265,7 @@ type running struct {
 func serve(t *testing.T, mesh *fakeMesh, server *mcp.Server, opts ...Option) *running {
 	t.Helper()
 
-	client := protocol.NewClient(mesh.server.URL, "ptk_1_secret")
+	client := protocol.NewClient(mesh.server.URL, "prt_tk_1_secret")
 	ctx, cancel := context.WithCancel(context.Background())
 
 	r := &running{t: t, client: client, stop: cancel, ran: make(chan error, 1)}
@@ -432,7 +432,7 @@ func TestAChangedToolListIsDeclaredAgain(t *testing.T) {
 func TestACallFromTheServerIsRefused(t *testing.T) {
 	mesh := startFakeMesh(t)
 
-	client := protocol.NewClient(mesh.server.URL, "ptk_1_secret")
+	client := protocol.NewClient(mesh.server.URL, "prt_tk_1_secret")
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

@@ -19,7 +19,7 @@ func writeConfig(t *testing.T, body string) string {
 // An attachment is a credential and a target, and nothing else: the token
 // resolves to its connection and subscription.
 func TestLoadConfig(t *testing.T) {
-	t.Setenv("RELAY_TOKEN", "ptk_ABC_secret")
+	t.Setenv("RELAY_TOKEN", "prt_tk_ABC_secret")
 	t.Setenv("APP_SECRET", "shared")
 
 	path := writeConfig(t, `
@@ -49,7 +49,7 @@ attachments:
 	}
 
 	first := cfg.Attachments[0]
-	if first.Credential != "ptk_ABC_secret" {
+	if first.Credential != "prt_tk_ABC_secret" {
 		t.Fatalf("credential was not expanded: %q", first.Credential)
 	}
 	if first.Forward.Headers["X-Partite-Relay-Secret"] != "shared" {
@@ -102,7 +102,7 @@ attachments:
 }
 
 func TestLoadConfigRejectsBadAttachments(t *testing.T) {
-	t.Setenv("RELAY_TOKEN", "ptk_ABC_secret")
+	t.Setenv("RELAY_TOKEN", "prt_tk_ABC_secret")
 
 	tests := []struct {
 		name string
@@ -163,7 +163,7 @@ func TestLoadConfigRejectsBadAttachments(t *testing.T) {
 // The laptop case needs no file and no ids: a bare -- means spawn, and the
 // credential comes from the environment.
 func TestFlagsConfigureASpawnAttachment(t *testing.T) {
-	t.Setenv(tokenEnv, "ptk_ABC_secret")
+	t.Setenv(tokenEnv, "prt_tk_ABC_secret")
 
 	f, err := parseFlags("test", []string{"--", "python", "server.py"})
 	if err != nil {
@@ -188,7 +188,7 @@ func TestFlagsConfigureASpawnAttachment(t *testing.T) {
 }
 
 func TestFlagsConfigureAForwardAttachment(t *testing.T) {
-	t.Setenv(tokenEnv, "ptk_ABC_secret")
+	t.Setenv(tokenEnv, "prt_tk_ABC_secret")
 
 	f, err := parseFlags("test", []string{"-forward", "http://127.0.0.1:3000/mcp"})
 	if err != nil {
@@ -216,7 +216,7 @@ func TestFlagsRequireACredential(t *testing.T) {
 }
 
 func TestFlagsRejectBothTargets(t *testing.T) {
-	t.Setenv(tokenEnv, "ptk_ABC_secret")
+	t.Setenv(tokenEnv, "prt_tk_ABC_secret")
 
 	f, err := parseFlags("test", []string{"-forward", "http://127.0.0.1:3000/mcp", "--", "python"})
 	if err != nil {

@@ -358,7 +358,7 @@ func startClient(t *testing.T) (*fakeMesh, *Client) {
 	server := httptest.NewServer(mesh.handler())
 	t.Cleanup(server.Close)
 
-	client := NewClient(server.URL, "ptk_TEST_secret")
+	client := NewClient(server.URL, "prt_tk_TEST_secret")
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -511,7 +511,7 @@ func TestCloseHandsBackOutstandingWork(t *testing.T) {
 	server := httptest.NewServer(mesh.handler())
 	defer server.Close()
 
-	client := NewClient(server.URL, "ptk_TEST_secret")
+	client := NewClient(server.URL, "prt_tk_TEST_secret")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -575,7 +575,7 @@ func TestARefusedKeyIsReportedAndSticky(t *testing.T) {
 	server := httptest.NewServer(mesh.handler())
 	defer server.Close()
 
-	client := NewClient(server.URL, "ptk_TEST_secret")
+	client := NewClient(server.URL, "prt_tk_TEST_secret")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	defer client.Close(ctx)
@@ -703,7 +703,7 @@ func TestShutdownWaitsForOutstandingCalls(t *testing.T) {
 	server := httptest.NewServer(mesh.handler())
 	defer server.Close()
 
-	client := NewClient(server.URL, "ptk_TEST_secret")
+	client := NewClient(server.URL, "prt_tk_TEST_secret")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -762,7 +762,7 @@ func TestShutdownClosesEvenWhenTheWaitExpires(t *testing.T) {
 	server := httptest.NewServer(mesh.handler())
 	defer server.Close()
 
-	client := NewClient(server.URL, "ptk_TEST_secret")
+	client := NewClient(server.URL, "prt_tk_TEST_secret")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -805,7 +805,7 @@ func TestASecondShutdownReportsTheFirst(t *testing.T) {
 	server := httptest.NewServer(mesh.handler())
 	defer server.Close()
 
-	client := NewClient(server.URL, "ptk_TEST_secret")
+	client := NewClient(server.URL, "prt_tk_TEST_secret")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	defer client.Close(ctx)
@@ -846,7 +846,7 @@ func TestCloseWithAnExpiredContextSkipsMeshQuietly(t *testing.T) {
 	server := httptest.NewServer(mesh.handler())
 	defer server.Close()
 
-	client := NewClient(server.URL, "ptk_TEST_secret")
+	client := NewClient(server.URL, "prt_tk_TEST_secret")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -891,7 +891,7 @@ func TestAFailingEventStreamDoesNotChurnSessions(t *testing.T) {
 	server := httptest.NewServer(mesh.handler())
 	defer server.Close()
 
-	client := NewClient(server.URL, "ptk_TEST_secret")
+	client := NewClient(server.URL, "prt_tk_TEST_secret")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	defer client.Close(ctx)
@@ -919,7 +919,7 @@ func TestASilentEventStreamIsGivenUpOn(t *testing.T) {
 
 	// A stream whose headers never arrive is bounded by this, not by the
 	// heartbeat watchdog, which cannot start until the stream is running.
-	client := NewClient(server.URL, "ptk_TEST_secret")
+	client := NewClient(server.URL, "prt_tk_TEST_secret")
 	client.establishStreamTimeout = 200 * time.Millisecond
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1169,7 +1169,7 @@ func TestTheWireCarriesWhatTheProtocolSays(t *testing.T) {
 	client.SetTools(echoTool())
 	waitUntil(t, "a session", func() bool { return mesh.sessionCount() == 1 })
 
-	if got := mesh.authorizationSeen(); got != schemeBearer+" ptk_TEST_secret" {
+	if got := mesh.authorizationSeen(); got != schemeBearer+" prt_tk_TEST_secret" {
 		t.Fatalf("the tunnel key was not presented as a bearer token: %q", got)
 	}
 
@@ -1203,7 +1203,7 @@ func TestARefusedDeclarationReachesTheCaller(t *testing.T) {
 	server := httptest.NewServer(mesh.handler())
 	defer server.Close()
 
-	client := NewClient(server.URL, "ptk_TEST_secret")
+	client := NewClient(server.URL, "prt_tk_TEST_secret")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	defer client.Close(ctx)
@@ -1264,7 +1264,7 @@ func TestNoGoroutineOutlivesClose(t *testing.T) {
 	server := httptest.NewServer(mesh.handler())
 	defer server.Close()
 
-	client := NewClient(server.URL, "ptk_TEST_secret")
+	client := NewClient(server.URL, "prt_tk_TEST_secret")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -1366,7 +1366,7 @@ func TestCompletingDoesNotBlockBehindClose(t *testing.T) {
 	server := httptest.NewServer(mesh.handler())
 	defer server.Close()
 
-	client := NewClient(server.URL, "ptk_TEST_secret")
+	client := NewClient(server.URL, "prt_tk_TEST_secret")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
