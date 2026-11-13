@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	github.com/google/jsonschema-go v0.4.3
 	github.com/modelcontextprotocol/go-sdk v1.8.0
-	github.com/partite-ai/mcp-lite v0.0.0-20261004050552-6db41744d075
+	github.com/partite-ai/mcp-lite v0.0.0-20261113040355-9c3e8e5a34b6
 	gopkg.in/yaml.v3 v3.0.1
 )
 
