@@ -6,7 +6,23 @@ The relay connects out to mesh and pulls work down that connection.
 Mesh queues each tool call. If the relay is offline the call waits, and the agent
 run resumes when the answer arrives.
 
-The protocol is written up in `mcp_tunnel_protocol.md` in the mesh repository.
+The protocol is written up in
+[`mcp_tunnel_protocol.md`](https://github.com/partite-ai/mesh/blob/main/mcp_tunnel_protocol.md)
+in the mesh repository.
+
+## Install
+
+The relay needs Go 1.26 or later to build:
+
+```sh
+go install github.com/partite-ai/mcptunnel/cmd/partite-mcp-relay@latest
+```
+
+A Go program that serves its own MCP server uses the packages instead:
+
+```sh
+go get github.com/partite-ai/mcptunnel
+```
 
 ## What is here
 
@@ -157,3 +173,7 @@ declares them to mesh, and passes down the queued calls. `WithMaxConcurrent` set
 how many run at once; the default is eight.
 
 Use the `relay` package for a server this program does not host.
+
+## License
+
+[Apache License 2.0](LICENSE.md)
