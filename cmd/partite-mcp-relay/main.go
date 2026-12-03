@@ -27,7 +27,9 @@ import (
 	"github.com/partite-ai/mcptunnel/relay"
 )
 
-const version = "0.1.0"
+// version is the release this binary was built from. A release build sets it
+// with -ldflags "-X main.version=<tag>".
+var version = "dev"
 
 // tokenEnv is where the relay looks for a credential when none is configured, so
 // the laptop case needs no file.

@@ -1,0 +1,131 @@
+name: Release binaries and Homebrew
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  GOWORK: 'off'
+  GOFLAGS: '-mod=readonly'
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, os: darwin, arch: arm64 }
+          - { runner: macos-15-intel, os: darwin, arch: amd64 }
+          - { runner: ubuntu-24.04, os: linux, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, os: linux, arch: arm64 }
+          - { runner: windows-2025, os: windows, arch: amd64 }
+          - { runner: windows-11-arm, os: windows, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - name: Build and verify the relay
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          CGO_ENABLED: '0'
+          EXE: ${{ matrix.os == 'windows' && '.exe' || '' }}
+        run: |
+          mkdir -p dist
+          go build -trimpath -ldflags "-s -w -X main.version=$RELEASE_TAG" -o "dist/partite-mcp-relay$EXE" ./cmd/partite-mcp-relay
+          test "$("dist/partite-mcp-relay$EXE" version)" = "$RELEASE_TAG"
+      - name: Package for macOS and Linux
+        if: matrix.os != 'windows'
+        run: tar -czf "dist/partite-mcp-relay-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" -C dist partite-mcp-relay -C "$GITHUB_WORKSPACE" README.md LICENSE.md
+      - name: Package for Windows
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: Compress-Archive -Path dist/partite-mcp-relay.exe, README.md, LICENSE.md -DestinationPath dist/partite-mcp-relay-windows-${{ matrix.arch }}.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: partite-mcp-relay-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: partite-mcp-relay-*
+          merge-multiple: true
+          path: dist
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum \
+            partite-mcp-relay-darwin-arm64.tar.gz partite-mcp-relay-darwin-amd64.tar.gz \
+            partite-mcp-relay-linux-arm64.tar.gz partite-mcp-relay-linux-amd64.tar.gz \
+            partite-mcp-relay-windows-arm64.zip partite-mcp-relay-windows-amd64.zip > checksums.txt
+          if gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft | grep -qx false; then
+            echo "Release already published; leaving its assets unchanged."
+            exit 0
+          fi
+          release_flags=(--latest)
+          prerelease_flags=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            release_flags=(--latest=false)
+            prerelease_flags=(--prerelease)
+          fi
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" --generate-notes "${prerelease_flags[@]}"
+          fi
+          gh release upload "$RELEASE_TAG" ./*.tar.gz ./*.zip checksums.txt --clobber
+          gh release edit "$RELEASE_TAG" --draft=false "${release_flags[@]}" "${prerelease_flags[@]}"
+  homebrew:
+    needs: release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/create-github-app-token@v3
+        id: tap-token
+        with:
+          client-id: ${{ vars.HOMEBREW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
+          owner: partite-ai
+          repositories: homebrew-tap
+          permission-contents: write
+      - uses: actions/checkout@v7
+        with:
+          repository: partite-ai/homebrew-tap
+          token: ${{ steps.tap-token.outputs.token }}
+          path: homebrew-tap
+      - name: Generate and push formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release download "$RELEASE_TAG" --pattern checksums.txt --dir release
+          python3 scripts/update-homebrew.py "$RELEASE_TAG" release/checksums.txt homebrew-tap/Formula/mcp-relay.rb
+          cd homebrew-tap
+          git add Formula/mcp-relay.rb
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "mcp-relay $RELEASE_TAG"
+          git push

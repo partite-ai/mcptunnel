@@ -12,7 +12,18 @@ in the mesh repository.
 
 ## Install
 
-The relay needs Go 1.26 or later to build:
+With Homebrew, on macOS or Linux:
+
+```sh
+brew install partite-ai/tap/mcp-relay
+```
+
+On Windows, download `partite-mcp-relay-windows-amd64.zip` or
+`partite-mcp-relay-windows-arm64.zip` from the
+[latest release](https://github.com/partite-ai/mcptunnel/releases/latest). Each
+release also has archives for macOS and Linux.
+
+To build it with Go 1.26 or later:
 
 ```sh
 go install github.com/partite-ai/mcptunnel/cmd/partite-mcp-relay@latest
