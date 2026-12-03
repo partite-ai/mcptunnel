@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -44,17 +43,12 @@ func (r *Relay) newDispatcher(ctx context.Context) dispatcher {
 	return newSharedWorkers(ctx, r)
 }
 
-// JSON-RPC error codes the SDK uses for its own transport signalling rather than
-// for anything a server said. They are ordinary JSON-RPC errors on the wire, so
-// nothing but the code tells them apart from a server's refusal.
-//
-// See ErrClientClosing, ErrServerClosing and ErrRejected in the SDK's internal
-// jsonrpc2 package, none of which its public API exports.
-const (
-	codeClientClosing       = -32003
-	codeServerClosing       = -32004
-	codeRejectedByTransport = -32005
-)
+// codeRejectedByTransport is the code of the SDK's jsonrpc2.ErrRejected, which
+// its transports wrap around a failure to reach the server for one call, such
+// as a refused socket or a 503. It is a JSON-RPC error in form only, so nothing
+// but the code tells it apart from a server's refusal. The SDK does not export
+// it.
+const codeRejectedByTransport = -32005
 
 // attemptsPerCall is how many connections one call may be tried on.
 //
@@ -152,7 +146,7 @@ func (r *Relay) complete(ctx context.Context, call *protocol.Delivery, result *m
 // connection once, the way serveCall does. A read has no error result, so every
 // failure is answered with a JSON-RPC error.
 func (r *Relay) serveRead(ctx context.Context, inst *instance, call *protocol.Delivery) {
-	params := &mcp.ReadResourceParams{Meta: maps.Clone(call.Read.Params.Meta), URI: call.Read.Params.URI}
+	params := &mcp.ReadResourceParams{Meta: call.Read.Params.Meta, URI: call.Read.Params.URI}
 
 	var result *mcp.ReadResourceResult
 	var err error
@@ -209,12 +203,12 @@ func (r *Relay) readOnce(ctx context.Context, inst *instance, params *mcp.ReadRe
 //
 // _meta travels. Mesh and the MCP server agree between themselves what is in
 // there, and making the call again rather than forwarding its bytes means the
-// relay has to carry it across on purpose. It is copied rather than shared,
-// because the SDK writes its own entries into whatever map it is given and the
-// delivered call is not this package's to alter.
+// relay has to carry it across on purpose. The map is shared with the delivered
+// call: the mcp-lite session adds its own keys to the encoded request, not to
+// the map.
 func outgoingCall(delivered *mcp.CallToolParamsRaw) *mcp.CallToolParams {
 	params := &mcp.CallToolParams{
-		Meta:           maps.Clone(delivered.Meta),
+		Meta:           delivered.Meta,
 		Name:           delivered.Name,
 		InputResponses: delivered.InputResponses,
 		RequestState:   delivered.RequestState,
@@ -238,29 +232,16 @@ func outgoingCall(delivered *mcp.CallToolParamsRaw) *mcp.CallToolParams {
 //
 // Anything else — a closed pipe, a dead child, an MCP session the server has
 // forgotten — leaves nothing to call on, so the connection is replaced.
-//
-// The closing codes are named here rather than inferred, because they are
-// JSON-RPC errors too and today only reach this package flattened into the text
-// of [mcp.ErrConnectionClosed]. Reading them positively keeps this from
-// inverting if the SDK ever wraps them with %w.
 func connectionSurvived(err error) bool {
 	var wire *jsonrpc.Error
-	if !errors.As(err, &wire) {
-		return false
-	}
-	return wire.Code != codeClientClosing && wire.Code != codeServerClosing
+	return errors.As(err, &wire)
 }
 
 // serverRefusal returns the JSON-RPC error the MCP server answered with, or nil
 // when the error came from somewhere short of the server.
 func serverRefusal(err error) *jsonrpc.Error {
 	var wire *jsonrpc.Error
-	if !errors.As(err, &wire) {
-		return nil
-	}
-	switch wire.Code {
-	case codeClientClosing, codeServerClosing, codeRejectedByTransport:
-		// The SDK's own signalling: the request never reached the server.
+	if !errors.As(err, &wire) || wire.Code == codeRejectedByTransport {
 		return nil
 	}
 	return wire
